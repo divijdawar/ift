@@ -1,0 +1,42 @@
+{
+  "study_doi": "10.1021/acsami.9b08106",
+  "measurement_method": "time-domain thermoreflectance",
+  "conductance_definition": "Effective conductance between Cu and diamond, across the TiC interlayer when present",
+  "specimens": {
+    "cu_diamond": {
+      "stack": ["Cu", "diamond"],
+      "temperature_k": null,
+      "interlayer_thickness_nm": 0,
+      "interlayer_crystallinity": null
+    },
+    "cu_tic_10nm_diamond": {
+      "stack": ["Cu", "TiC", "diamond"],
+      "temperature_k": null,
+      "interlayer_thickness_nm": 10,
+      "interlayer_crystallinity": "highly crystalline",
+      "interlayer_deposition_temperature_k": 873
+    }
+  },
+  "measurements": {
+    "cu_diamond": {
+      "g_w_m2_k": 63000000,
+      "error_bar_w_m2_k": null,
+      "extraction": "Labeled reference line"
+    },
+    "cu_tic_10nm_diamond": {
+      "g_w_m2_k": 93000000,
+      "error_bar_w_m2_k": [88000000, 103000000],
+      "extraction": "Digitized blue bar at 10 nm and its error bar, rounded to the nearest MW/(m² K)"
+    }
+  },
+  "comparison": {
+    "numerator": "cu_tic_10nm_diamond",
+    "denominator": "cu_diamond",
+    "target_ratio": 1.48,
+    "source": "https://discoveredmaterials.com/grand-challenges/interfacial-heat-transport/"
+  },
+  "measurement_source": {
+    "url": "https://d-nb.info/1223359530/34#page=21",
+    "locator": "Jia and Yang, Figure 27, page 2261, reproducing Chang et al. (ref. 80)"
+  }
+}

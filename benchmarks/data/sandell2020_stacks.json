@@ -1,0 +1,51 @@
+{
+  "doi": "10.3390/nano10040670",
+  "experiment": {
+    "measurement_method": "frequency-domain thermoreflectance",
+    "temperature_k": null,
+    "au_nominal_thickness_nm": 80,
+    "au_reference_thickness_nm": 84.3,
+    "au_reference_thickness_uncertainty_nm": 3,
+    "si_native_oxide_thickness_nm": 2.05,
+    "si_native_oxide_thickness_uncertainty_percent": 10,
+    "pmma_preparation": "spin-coated and vacuum-cured",
+    "pmma_mean_molecular_weight_da": 15000,
+    "pmma_thickness_measurement_error_lt_percent": 10,
+    "metal_deposition": "electron-beam evaporation"
+  },
+  "stacks": {
+    "aps": {
+      "paper_label": "APS",
+      "layers": ["Au", "PMMA", "SiO2", "Si"],
+      "adhesion_layer": null
+    },
+    "atps": {
+      "paper_label": "ATPS",
+      "layers": ["Au", "Ti", "PMMA", "SiO2", "Si"],
+      "adhesion_layer": {
+        "material": "Ti",
+        "nominal_thickness_nm": 2,
+        "reference_thickness_nm": 2.4,
+        "reference_thickness_uncertainty_nm": 0.1
+      }
+    },
+    "anps": {
+      "paper_label": "ANPS",
+      "layers": ["Au", "Ni", "PMMA", "SiO2", "Si"],
+      "adhesion_layer": {
+        "material": "Ni",
+        "nominal_thickness_nm": 2,
+        "reference_thickness_nm": 2.0,
+        "reference_thickness_uncertainty_nm": 0.1
+      }
+    }
+  },
+  "table_2": {
+    "total_experimental_error_percent": 10,
+    "fits": {
+      "aps": {"g_boundary_mw_m2_k": 59, "kappa_pmma_w_m_k": 0.198},
+      "atps": {"g_boundary_mw_m2_k": 115, "kappa_pmma_w_m_k": 0.211},
+      "anps": {"g_boundary_mw_m2_k": 139, "kappa_pmma_w_m_k": 0.212}
+    }
+  }
+}
