@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike
 
-from benchmarks.dmm import elastic_dmm, fetch_material_phonons, reconstruct_mesh
+from benchmarks.dmm import _checked_normal, _checked_temperatures, elastic_dmm, fetch_material_phonons, reconstruct_mesh
 
 MaterialKey = tuple[str, str]
 MeshShape = tuple[int, int, int]
@@ -29,7 +29,8 @@ def cached_bulk_mesh_loader(materials: Iterable[dict[str, Any]], *, maxsize: int
 def _mesh_shapes(meshes: Sequence[Sequence[int]]) -> list[MeshShape]:
     shapes = [tuple(shape) for shape in meshes]
     if len(shapes) < 2 or any(
-        len(shape) != 3 or any(not isinstance(size, (int, np.integer)) or size < 1 for size in shape)
+        len(shape) != 3
+        or any(isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size < 1 for size in shape)
         for shape in shapes
     ):
         raise ValueError("Provide at least two meshes with three positive integer dimensions each.")
@@ -37,6 +38,29 @@ def _mesh_shapes(meshes: Sequence[Sequence[int]]) -> list[MeshShape]:
         if coarse == fine or any(new < old for old, new in zip(coarse, fine, strict=True)):
             raise ValueError("Each mesh must refine the preceding mesh in at least one direction without coarsening another.")
     return shapes
+
+def _sweep_inputs(
+    meshes: Sequence[Sequence[int]],
+    bin_widths_thz: ArrayLike,
+    temperatures_k: ArrayLike,
+    normal_a: ArrayLike,
+    normal_b: ArrayLike,
+    rtol: float,
+) -> tuple[list[MeshShape], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    shapes = _mesh_shapes(meshes)
+    widths = np.asarray(bin_widths_thz, dtype=float)
+    if (
+        widths.ndim != 1 or widths.size < 2 or np.unique(widths).size != widths.size
+        or not np.isfinite(widths).all() or np.any(widths <= 0)
+    ):
+        raise ValueError("Provide at least two distinct, finite, positive bin widths in THz.")
+    if not np.isfinite(rtol) or not 0 < rtol < 1:
+        raise ValueError("Relative tolerance must lie strictly between zero and one.")
+
+    temperatures = _checked_temperatures(temperatures_k)
+    direction_a = _checked_normal(normal_a, "Interface normal A")
+    direction_b = _checked_normal(normal_b, "Interface normal B")
+    return shapes, widths, temperatures, direction_a, direction_b
 
 def dmm_convergence(
     material_a: MaterialKey,
@@ -56,19 +80,9 @@ def dmm_convergence(
     Each run stores conductance indexed by bin width, then temperature.
     A zero on the finest mesh leaves convergence unresolved.
     """
-    shapes = _mesh_shapes(meshes)
-    widths = np.asarray(bin_widths_thz, dtype=float)
-    if (
-        widths.ndim != 1 or widths.size < 2 or np.unique(widths).size != widths.size
-        or not np.isfinite(widths).all() or np.any(widths <= 0)
-    ):
-        raise ValueError("Provide at least two distinct, finite, positive bin widths in THz.")
-    if not np.isfinite(rtol) or not 0 < rtol < 1:
-        raise ValueError("Relative tolerance must lie strictly between zero and one.")
-
-    temperatures = np.atleast_1d(np.asarray(temperatures_k, dtype=float))
-    direction_a = np.asarray(normal_a, dtype=float)
-    direction_b = np.asarray(normal_b, dtype=float)
+    shapes, widths, temperatures, direction_a, direction_b = _sweep_inputs(
+        meshes, bin_widths_thz, temperatures_k, normal_a, normal_b, rtol,
+    )
     runs = []
     for shape in shapes:
         mesh_a, mesh_b = load_mesh(material_a, shape), load_mesh(material_b, shape)
@@ -127,7 +141,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--rtol", type=float, default=0.02, help="Relative tolerance (default: 0.02)")
     args = parser.parse_args(argv)
     try:
-        shapes = _mesh_shapes(args.mesh)
+        _sweep_inputs(args.mesh, args.bin_widths, args.temperatures, args.normal_a, args.normal_b, args.rtol)
     except ValueError as error:
         parser.error(str(error))
 
@@ -153,7 +167,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             key_a,
             key_b,
             load_mesh=cached_bulk_mesh_loader(materials.values()),
-            meshes=shapes,
+            meshes=args.mesh,
             bin_widths_thz=args.bin_widths,
             temperatures_k=args.temperatures,
             normal_a=args.normal_a,

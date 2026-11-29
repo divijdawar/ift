@@ -90,15 +90,21 @@ def _angle_average(a: IsotropicSolid, b: IsotropicSolid, mode: str, nodes: np.nd
     critical = {(incident_speed / speed)**2 for speed in speeds if speed > incident_speed}
     edges = [0.0, *sorted(critical), 1.0]
 
+    # u = sin(theta)**2 includes the normal flux weighting. The quadratic
+    # approach to each subinterval endpoint smooths critical-angle cusps.
+    phase = (np.pi / 2) * (nodes + 1)
+    normalized_u = np.sin(phase / 2)**2
+    transformed_weights = np.sin(phase) * weights
+    # Normalize the Jacobian-weighted rule to integrate constant transmission exactly.
+    transformed_weights /= transformed_weights.sum()
     average = 0.0
     for lower, upper in zip(edges[:-1], edges[1:], strict=True):
-        # Integrating over u = sin(theta)**2 includes the normal flux weighting.
-        half_width = (upper - lower) / 2
-        u = (lower + upper) / 2 + half_width * nodes
+        width = upper - lower
+        u = lower + width * normalized_u
         # Interior nodes in a very narrow interval can round to grazing incidence.
         p = np.minimum(np.sqrt(u) / incident_speed, max_slowness)
         transmission = np.array([scattering(a, b, mode, slowness)[1].sum() for slowness in p])
-        average += half_width * (weights @ transmission)
+        average += width * (transformed_weights @ transmission)
     return average
 
 def acoustic_amm(
@@ -126,7 +132,7 @@ def acoustic_amm(
     if not np.isfinite(omega_cut_rad_s) or omega_cut_rad_s <= 0:
         raise ValueError("Angular frequency cutoff must be finite and positive in rad/s.")
     for name, order in (("angle_order", angle_order), ("frequency_order", frequency_order)):
-        if not isinstance(order, (int, np.integer)) or order < 1:
+        if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 1:
             raise ValueError(f"{name} must be a positive integer.")
 
     nodes, weights = np.polynomial.legendre.leggauss(angle_order)

@@ -13,7 +13,6 @@ PHONON_FIELDS = (
     "supercell_matrix",
     "primitive_matrix",
     "born",
-    "epsilon_electronic",
     "epsilon_static",
 )
 
@@ -35,12 +34,15 @@ def fetch_material_phonons(mpr: Any, material_id: str, phonon_task_id: str | Non
         raise ValueError(f"{material_id}: choose a Pheasy task using --task-a or --task-b. Available tasks: {choices}.")
 
     phonons = mpr.materials.phonon
-    task = phonons.search(
+    tasks = phonons.search(
         identifiers=[phonon_task_id],
         phonon_method=PHONON_METHOD,
         all_fields=False,
         fields=["identifier", *PHONON_FIELDS],
-    )[0]
+    )
+    if not tasks:
+        raise ValueError(f"{material_id} ({phonon_task_id}): Pheasy phonon task document not found.")
+    task = tasks[0]
 
     force_constants = np.asarray(phonons.get_forceconstants_from_phonon_id(phonon_task_id, PHONON_METHOD), dtype=float)
     if (
@@ -105,6 +107,7 @@ def reconstruct_mesh(material: dict[str, Any], mesh_numbers: list[int]) -> dict[
         units = get_physical_units()
         phonon.nac_params = {"born": primitive_born, "dielectric": dielectric, "factor": units.Hartree * units.Bohr}
 
+    # Directional flux needs each velocity in the orbit before projection onto a normal.
     mesh = phonon.run_mesh(mesh_numbers, is_mesh_symmetry=False, is_gamma_center=True, with_group_velocities=True)
     # Nq is the number of q-points. Nb is the number of phonon branches.
     return {
@@ -141,6 +144,23 @@ def _angular_frequencies(mesh: dict[str, Any]) -> np.ndarray:
 
     return frequencies * _THZ_TO_RAD_S
 
+def _checked_temperatures(temperatures_k: ArrayLike) -> np.ndarray:
+    temperatures = np.atleast_1d(np.asarray(temperatures_k, dtype=float))
+    if (
+        temperatures.ndim != 1
+        or temperatures.size == 0
+        or not np.isfinite(temperatures).all()
+        or np.any(temperatures <= 0.0)
+    ):
+        raise ValueError("Temperatures must be a finite, positive scalar or nonempty one-dimensional array in kelvin.")
+    return temperatures
+
+def _checked_normal(normal: ArrayLike, name: str) -> np.ndarray:
+    direction = np.asarray(normal, dtype=float)
+    if direction.shape != (3,) or not np.isfinite(direction).all() or not direction.any():
+        raise ValueError(f"{name} must be a finite, nonzero Cartesian vector.")
+    return direction
+
 def _incident_flux_per_bin(
     mesh: dict[str, Any], 
     omega: np.ndarray, 
@@ -163,9 +183,7 @@ def _incident_flux_per_bin(
     if not np.isfinite(volume) or volume <= 0.0:
         raise ValueError(f"{material}: primitive-cell volume must be finite and positive.")
 
-    direction = np.asarray(normal, dtype=float)
-    if direction.shape != (3,) or not np.isfinite(direction).all() or not direction.any():
-        raise ValueError(f"{material}: interface normal must be a finite, nonzero Cartesian vector.")
+    direction = _checked_normal(normal, f"{material}: interface normal")
     direction = direction / np.max(np.abs(direction))
     direction /= np.linalg.norm(direction)
     incident = np.maximum(velocities @ direction, 0.0)
@@ -187,14 +205,7 @@ def elastic_dmm(
     The incident spectra are per unit angular frequency. Conductance and
     resistance are area-specific and follow the supplied temperature order.
     """
-    temperatures = np.atleast_1d(np.asarray(temperatures_k, dtype=float))
-    if (
-        temperatures.ndim != 1
-        or temperatures.size == 0
-        or not np.isfinite(temperatures).all()
-        or np.any(temperatures <= 0.0)
-    ):
-        raise ValueError("Temperatures must be a finite, positive scalar or nonempty one-dimensional array in kelvin.")
+    temperatures = _checked_temperatures(temperatures_k)
     if not np.isfinite(bin_width_thz) or bin_width_thz <= 0.0:
         raise ValueError("Bin width must be finite and positive in THz.")
 

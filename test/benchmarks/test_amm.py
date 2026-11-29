@@ -13,7 +13,6 @@ SOLID_B = IsotropicSolid(6050.0, 8100.0, 4300.0)
 OMEGA_CUT = 2 * np.pi * 5e12
 BOLTZMANN = 1.380649e-23
 
-
 @pytest.mark.parametrize("mode", MODES)
 def test_identical_solids_transmit_without_conversion(mode):
     expected = np.eye(3)[MODES.index(mode)]
@@ -29,7 +28,6 @@ def _normal_incidence_transmission(speed_a, speed_b):
 
 NORMAL_P = _normal_incidence_transmission(SOLID_A.longitudinal_m_s, SOLID_B.longitudinal_m_s)
 NORMAL_S = _normal_incidence_transmission(SOLID_A.transverse_m_s, SOLID_B.transverse_m_s)
-
 
 @pytest.mark.parametrize(
     "solid_b,mode,p,expected_transmission",
@@ -72,6 +70,33 @@ def test_acoustic_amm_end_to_end():
     np.testing.assert_allclose(g * forward["r_k_m2_k_w"], 1.0, rtol=1e-12)
     np.testing.assert_allclose(g[1] / g[0], 8.0, rtol=1e-10)
     np.testing.assert_allclose(g, reverse["g_w_m2_k"], rtol=1e-6, atol=0)
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        pytest.param(SOLID_A, SOLID_B, id="original-pair"),
+        pytest.param(
+            IsotropicSolid(3515.0, 18000.0, 12300.0),
+            IsotropicSolid(1180.0, 2730.0, 1390.0),
+            id="large-speed-contrast",
+        ),
+    ],
+)
+def test_low_order_angle_quadrature_converges_in_both_directions(a, b):
+    reference = acoustic_amm(a, b, 300, OMEGA_CUT, angle_order=96)["g_w_m2_k"]
+    for source, destination in ((a, b), (b, a)):
+        conductance = acoustic_amm(source, destination, 300, OMEGA_CUT, angle_order=np.int64(32))["g_w_m2_k"]
+        np.testing.assert_allclose(conductance, reference, rtol=2e-8, atol=0)
+
+def test_one_angle_node_preserves_unit_transmission_for_identical_solids():
+    result = acoustic_amm(SOLID_A, SOLID_A, 300, OMEGA_CUT, angle_order=1)
+    np.testing.assert_allclose(result["angle_averaged_transmission"], 1.0, rtol=1e-12, atol=0)
+
+@pytest.mark.parametrize("order_name", ("angle_order", "frequency_order"))
+@pytest.mark.parametrize("order", (True, np.bool_(True)))
+def test_acoustic_amm_rejects_boolean_quadrature_orders(order_name, order):
+    with pytest.raises(ValueError, match=rf"^{order_name} must be a positive integer\.$"):
+        acoustic_amm(SOLID_A, SOLID_B, 300, OMEGA_CUT, **{order_name: order})
 
 def test_nearly_equal_transverse_speeds_match_the_equal_speed_limit():
     equal = IsotropicSolid(SOLID_B.density_kg_m3, SOLID_B.longitudinal_m_s, SOLID_A.transverse_m_s)

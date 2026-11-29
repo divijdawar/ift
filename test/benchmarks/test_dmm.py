@@ -1,8 +1,19 @@
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
-from benchmarks.dmm import elastic_dmm, reconstruct_mesh
+from benchmarks.dmm import elastic_dmm, fetch_material_phonons, reconstruct_mesh
 
+def test_fetch_reports_missing_phonon_task_document():
+    mpr = Mock()
+    mpr.materials.summary.search.return_value = [{"phonon_IDs": {"pheasy": ["task-1"]}}]
+    mpr.materials.phonon.search.return_value = []
+
+    with pytest.raises(ValueError, match=r"mp-804 \(task-1\): Pheasy phonon task document not found"):
+        fetch_material_phonons(mpr, "mp-804")
+
+    mpr.materials.phonon.get_forceconstants_from_phonon_id.assert_not_called()
 
 @pytest.fixture
 def one_bin_inputs():

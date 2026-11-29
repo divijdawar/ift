@@ -69,3 +69,59 @@ def test_bulk_mesh_cache_reuses_material_across_pairs(monkeypatch):
     assert [call.args for call in reconstruct.call_args_list] == [
         (material_a, list(FINE)), (material_b, list(FINE)), (material_c, list(FINE))
     ]
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        pytest.param({"temperatures_k": [-1]}, "Temperatures must", id="negative-temperature"),
+        pytest.param({"temperatures_k": []}, "Temperatures must", id="empty-temperatures"),
+        pytest.param({"temperatures_k": [[300]]}, "Temperatures must", id="matrix-temperatures"),
+        pytest.param({"normal_a": [0, 0, 0]}, "Interface normal A", id="zero-normal-a"),
+        pytest.param({"normal_b": [1, np.nan, 0]}, "Interface normal B", id="nonfinite-normal-b"),
+        pytest.param({"normal_b": [1, 0]}, "Interface normal B", id="short-normal-b"),
+        pytest.param({"meshes": [(True, 12, 12), FINE]}, "positive integer dimensions", id="boolean-mesh"),
+    ],
+)
+def test_convergence_validates_inputs_before_loading_meshes(overrides, message):
+    load = Mock(side_effect=AssertionError("Invalid input reached the mesh loader."))
+    inputs = {
+        "meshes": [COARSE, FINE],
+        "bin_widths_thz": [0.1, 0.3],
+        "temperatures_k": [300],
+        "normal_a": [1, 0, 0],
+        "normal_b": [-1, 0, 0],
+    }
+
+    with pytest.raises(ValueError, match=message):
+        convergence.dmm_convergence(KEY_A, KEY_B, load_mesh=load, **(inputs | overrides))
+
+    load.assert_not_called()
+
+@pytest.mark.parametrize(
+    "flag,values,message",
+    [
+        ("--temperatures", ["-10"], "Temperatures must"),
+        ("--normal-a", ["0", "0", "0"], "Interface normal A"),
+        ("--normal-b", ["nan", "0", "0"], "Interface normal B"),
+        ("--bin-widths", ["0.1", "0.1"], "bin widths in THz"),
+        ("--rtol", ["1"], "Relative tolerance"),
+    ],
+)
+def test_convergence_cli_validates_sweep_before_requiring_api_key(flag, values, message, monkeypatch, capsys):
+    monkeypatch.delenv("MP_API_KEY", raising=False)
+    options = {
+        "--temperatures": ["300"],
+        "--normal-a": ["1", "0", "0"],
+        "--normal-b": ["-1", "0", "0"],
+        "--bin-widths": ["0.1", "0.3"],
+        flag: values,
+    }
+    args = ["mp-a", "mp-b", "--mesh", "12", "12", "12", "--mesh", "24", "24", "24"]
+    for option, arguments in options.items():
+        args.extend((option, *arguments))
+
+    with pytest.raises(SystemExit) as error:
+        convergence.main(args)
+
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
