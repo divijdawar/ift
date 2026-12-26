@@ -12,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
+from scipy.spatial import cKDTree
 
 from benchmarks.amm import IsotropicSolid
 from model.structure import (
@@ -48,11 +49,11 @@ class ForceEngine(Protocol):
     def evaluate(self, structure: AtomStructure) -> ForceResult: ...
 
 class MaceForceEngine:
-    """MACE-MPA-0 + D3(BJ) universal MLIP force engine with lazy imports and offline weight support."""
+    """MACE-OMAT-0 / MPA-0 + D3(BJ) universal MLIP force engine with lazy imports and offline weight support."""
 
     def __init__(
         self,
-        model: str = "medium-mpa-0",
+        model: str = "medium-omat-0",
         *,
         dispersion: bool = True,
         d3_damping: str = "bj",
@@ -192,28 +193,59 @@ class HarmonicSpringEngine:
                 frac[:, axis] %= 1.0
         wrapped = frac @ latt
 
-        for i in range(n):
-            for j in range(i, n):
-                shells = self._shells_for(syms[i], syms[j])
-                d0 = wrapped[j] - wrapped[i]
-                vecs = d0[None, :] + shift_cart
-                dists = np.linalg.norm(vecs, axis=1)
-                pair_scale = 0.5 if i == j else 1.0
+        n_shifts = len(shift_cart)
+        img_pos = (wrapped[None, :, :] + shift_cart[:, None, :]).reshape(-1, 3)
+        img_atom = np.tile(np.arange(n, dtype=np.intp), n_shifts)
+        tree_base = cKDTree(wrapped)
+        tree_img = cKDTree(img_pos)
+        neighbor_lists = tree_base.query_ball_tree(tree_img, r=max_cut)
+
+        i_idx_list: list[NDArray[np.intp]] = []
+        j_img_list: list[NDArray[np.intp]] = []
+        for i, nbrs in enumerate(neighbor_lists):
+            if nbrs:
+                arr = np.asarray(nbrs, dtype=np.intp)
+                i_idx_list.append(np.full(arr.size, i, dtype=np.intp))
+                j_img_list.append(arr)
+        if not i_idx_list:
+            return ForceResult(energy_ev=0.0, forces_ev_angstrom=forces)
+
+        i_idx = np.concatenate(i_idx_list)
+        j_img = np.concatenate(j_img_list)
+        j_atom = img_atom[j_img]
+        vecs = img_pos[j_img] - wrapped[i_idx]
+        dists = np.linalg.norm(vecs, axis=1)
+        pos_mask = dists > 1e-8
+        i_idx, j_atom, vecs, dists = i_idx[pos_mask], j_atom[pos_mask], vecs[pos_mask], dists[pos_mask]
+
+        sym_arr = np.asarray(syms)
+        unique_syms = sorted(set(syms))
+        for a_idx, sym_a in enumerate(unique_syms):
+            for sym_b in unique_syms[a_idx:]:
+                shells = self._shells_for(sym_a, sym_b)
+                if sym_a == sym_b:
+                    pair_mask = (sym_arr[i_idx] == sym_a) & (sym_arr[j_atom] == sym_b)
+                else:
+                    pair_mask = ((sym_arr[i_idx] == sym_a) & (sym_arr[j_atom] == sym_b)) | (
+                        (sym_arr[i_idx] == sym_b) & (sym_arr[j_atom] == sym_a)
+                    )
+                if not np.any(pair_mask):
+                    continue
+                pi = i_idx[pair_mask]
+                pv = vecs[pair_mask]
+                pd = dists[pair_mask]
                 for k_r, r0, r_min, r_max in shells:
                     if k_r == 0.0:
                         continue
-                    mask = (dists > r_min) & (dists <= r_max)
-                    if not np.any(mask):
+                    smask = (pd > r_min) & (pd <= r_max)
+                    if not np.any(smask):
                         continue
-                    v_sel = vecs[mask]
-                    r_sel = dists[mask]
-                    u_sel = v_sel / r_sel[:, None]
+                    r_sel = pd[smask]
                     dr = r_sel - r0
-                    energy += pair_scale * float(np.sum(0.5 * k_r * dr**2))
-                    f_ij = ((k_r * dr)[:, None] * u_sel).sum(axis=0)
-                    if i != j:
-                        forces[i] += f_ij
-                        forces[j] -= f_ij
+                    u_sel = pv[smask] / r_sel[:, None]
+                    # Every undirected bond (i, j, +S) and (j, i, -S) appears twice across wrapped x img_pos.
+                    energy += 0.25 * k_r * float(np.sum(dr**2))
+                    np.add.at(forces, pi[smask], (k_r * dr)[:, None] * u_sel)
         return ForceResult(energy_ev=energy, forces_ev_angstrom=forces)
 
 class ReferenceBondSpringEngine:
@@ -442,9 +474,9 @@ def compute_crystalline_bulk(
     is_metal: bool = False,
     mesh_numbers: tuple[int, int, int] | None = None,
     bin_width_thz: float = 0.1,
-    min_supercell_angstrom: float = 8.0,
+    min_supercell_angstrom: float = 12.5,
     displacement_angstrom: float = 0.01,
-    max_supercell_atoms: int = 216,
+    max_supercell_atoms: int = 512,
     gamma_imag_tol_thz: float = 0.05,
 ) -> BulkThermalData:
     """Compute crystalline BulkThermalData using Phonopy finite displacements and ir-BZ star expansion."""
@@ -456,8 +488,11 @@ def compute_crystalline_bulk(
         _, h, _ = primitive.axis_normal_and_area(axis)
         repeats.append(max(2, int(math.ceil(min_supercell_angstrom / max(h, 1e-6)))))
     while len(primitive) * repeats[0] * repeats[1] * repeats[2] > max_supercell_atoms and max(repeats) > 2:
-        idx = int(np.argmax(repeats))
-        repeats[idx] -= 1
+        max_r = max(repeats)
+        # Decrement all axes sharing the maximum repeat together to preserve crystal symmetry (e.g. [7,7,7] -> [6,6,6]).
+        for idx in range(3):
+            if repeats[idx] == max_r and repeats[idx] > 2:
+                repeats[idx] -= 1
     sc_mat = np.diag(repeats)
 
     phonon = Phonopy(primitive.to_phonopy_atoms(), supercell_matrix=sc_mat, primitive_matrix="P", calculator="vasp")
@@ -595,18 +630,20 @@ def compute_amorphous_bulk(
     *,
     name: str,
     is_metal: bool = False,
-    strain: float = 0.015,
+    strain: float = 0.02,
     bin_width_thz: float = 0.1,
     relax_internal: bool = True,
-    max_relax_steps: int = 80,
+    max_relax_steps: int = 40,
+    max_base_relax_steps: int = 120,
     max_relax_disp_angstrom: float = 0.6,
-    max_core_atoms: int = 400,
+    max_core_atoms: int = 300,
 ) -> BulkThermalData:
     """Relaxed-ion homogeneous-strain elastic + Debye/Cahill-Pohl bulk path for amorphous solids.
 
-    After each cell strain, short covalent bonds (< 1.65 A) are pre-projected back to their
-    unstrained lengths before bounded L-BFGS-B internal relaxation so soft intermolecular polymer
-    modes relax fully without stiff intramolecular bond contamination.
+    Converges the unstrained baseline tightly first, then SHAKE-projects short covalent bonds
+    (< 1.65 A) before bounded L-BFGS-B internal relaxation on each strained cell. If a strained
+    polymer ever undergoes a conformational basin hop (negative relaxed energy curvature), falls
+    back on that mode to the SHAKE-projected curvature rather than clamping to an unphysical floor.
     """
     sample = _compact_amorphous_core(core, max_core_atoms) if relax_internal else core
     vol_m3 = sample.volume_angstrom3() * _ANGSTROM_TO_M**3
@@ -615,19 +652,24 @@ def compute_amorphous_bulk(
         deformation: NDArray[np.float64],
         base_pos: NDArray[np.float64],
         covalent_bonds: list[tuple[int, int, NDArray[np.float64], float]],
-    ) -> tuple[float, NDArray[np.float64]]:
+        n_steps: int,
+        grad_tol: float,
+    ) -> tuple[float, float, NDArray[np.float64]]:
         new_latt = sample.lattice_angstrom @ deformation.T
         init_pos = base_pos @ deformation.T
         if not relax_internal:
             res = engine.evaluate(AtomStructure(new_latt, init_pos, sample.symbols, sample.pbc))
-            return res.energy_ev, init_pos
+            return res.energy_ev, res.energy_ev, init_pos
         if covalent_bonds and not np.allclose(deformation, np.eye(3)):
             init_pos = _project_covalent_bonds(init_pos, new_latt, covalent_bonds)
         x0 = init_pos.ravel()
         bounds = list(zip(x0 - max_relax_disp_angstrom, x0 + max_relax_disp_angstrom, strict=True))
+        first_energy: list[float] = []
 
         def fun_grad(x: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
             res = engine.evaluate(AtomStructure(new_latt, x.reshape(-1, 3), sample.symbols, sample.pbc))
+            if not first_energy:
+                first_energy.append(res.energy_ev)
             return res.energy_ev, -res.forces_ev_angstrom.ravel()
 
         opt = minimize(
@@ -636,19 +678,27 @@ def compute_amorphous_bulk(
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"maxiter": max_relax_steps, "gtol": 1e-3, "ftol": 1e-12},
+            options={"maxiter": n_steps, "gtol": grad_tol, "ftol": 1e-12},
         )
-        return float(opt.fun), opt.x.reshape(-1, 3)
+        e_init = first_energy[0] if first_energy else float(opt.fun)
+        return float(opt.fun), e_init, opt.x.reshape(-1, 3)
 
-    e0, pos0 = relaxed_energy(np.eye(3), sample.positions_angstrom, [])
+    e0, _, pos0 = relaxed_energy(np.eye(3), sample.positions_angstrom, [], max_base_relax_steps, 1e-2)
     relaxed_ref = AtomStructure(sample.lattice_angstrom, pos0, sample.symbols, sample.pbc)
     cov_bonds = _find_covalent_bonds(relaxed_ref) if relax_internal else []
 
+    def _safe_d2e(e_rel_p: float, e_rel_m: float, e_init_p: float, e_init_m: float) -> float:
+        d2e_rel = (e_rel_p - 2.0 * e0 + e_rel_m) * _EV_TO_J / (strain**2)
+        if d2e_rel > 0.0:
+            return d2e_rel
+        # Basin hop or residual baseline drift: fall back to SHAKE-projected curvature.
+        return (e_init_p - 2.0 * e0 + e_init_m) * _EV_TO_J / (strain**2)
+
     # Isotropic bulk modulus B from volumetric strain (1 + eps)*I: d2E/deps^2 = 9 * B * V.
-    e_vol_p, _ = relaxed_energy(np.eye(3) * (1.0 + strain), pos0, cov_bonds)
-    e_vol_m, _ = relaxed_energy(np.eye(3) * (1.0 - strain), pos0, cov_bonds)
-    d2e_vol = (e_vol_p - 2.0 * e0 + e_vol_m) * _EV_TO_J / (strain**2)
-    bulk_mod = max(d2e_vol / (9.0 * vol_m3), 1e8)
+    e_vol_p, e_vol_p0, _ = relaxed_energy(np.eye(3) * (1.0 + strain), pos0, cov_bonds, max_relax_steps, 2e-2)
+    e_vol_m, e_vol_m0, _ = relaxed_energy(np.eye(3) * (1.0 - strain), pos0, cov_bonds, max_relax_steps, 2e-2)
+    d2e_vol = _safe_d2e(e_vol_p, e_vol_m, e_vol_p0, e_vol_m0)
+    bulk_mod = max(d2e_vol / (9.0 * vol_m3), 5e8)
 
     # Isotropic shear modulus G from strictly volume-preserving pure shear (det(F) == 1):
     # F_ii = F_jj = sqrt(1 + eps^2), F_ij = F_ji = eps eliminates pressure contamination P_0 dV.
@@ -661,10 +711,10 @@ def compute_amorphous_bulk(
         def_m[i, i] = def_m[j, j] = diag_shear
         def_p[i, j] = def_p[j, i] = strain
         def_m[i, j] = def_m[j, i] = -strain
-        e_p, _ = relaxed_energy(def_p, pos0, cov_bonds)
-        e_m, _ = relaxed_energy(def_m, pos0, cov_bonds)
-        d2e_s = (e_p - 2.0 * e0 + e_m) * _EV_TO_J / (strain**2)
-        shear_samples.append(max(d2e_s / (4.0 * vol_m3), 5e7))
+        e_p, e_p0, _ = relaxed_energy(def_p, pos0, cov_bonds, max_relax_steps, 2e-2)
+        e_m, e_m0, _ = relaxed_energy(def_m, pos0, cov_bonds, max_relax_steps, 2e-2)
+        d2e_s = _safe_d2e(e_p, e_m, e_p0, e_m0)
+        shear_samples.append(max(d2e_s / (4.0 * vol_m3), 2e8))
     shear_mod = float(np.mean(shear_samples))
 
     density = sample.density_kg_m3()
@@ -711,7 +761,98 @@ def _rigid_shift_stiffness_component(
     df_n = df_ev_a * _EV_A_TO_N
     return sign * df_n / (2.0 * area_m2 * delta_angstrom * _ANGSTROM_TO_M)
 
-def compute_interface_stiffness(
+def relax_interface_window(
+    window: AtomStructure,
+    engine: ForceEngine,
+    normal: NDArray[np.float64],
+    left_indices: NDArray[np.intp],
+    right_indices: NDArray[np.intp],
+    bridge_indices: NDArray[np.intp] | None = None,
+    *,
+    mobile_half_width_angstrom: float = 4.5,
+    anchor_margin_angstrom: float = 2.5,
+    force_trigger_ev_angstrom: float = 0.08,
+    fmax_tol_ev_angstrom: float = 0.04,
+    max_steps: int = 45,
+    max_disp_angstrom: float = 0.4,
+) -> tuple[AtomStructure, float, float, int]:
+    """Conditionally relax interfacial atoms with outer bulk anchors frozen.
+
+    Eliminates unrelaxed on-top repulsive forces (which cancel rigid-shift shear stiffness K_par)
+    while keeping the macroscopic lead separation strictly fixed by freezing outer planes.
+    Returns (relaxed_window, fmax_init, fmax_final, n_steps).
+    """
+    n_hat = np.asarray(normal, dtype=float)
+    n_hat = n_hat / np.linalg.norm(n_hat)
+    z_win = window.positions_angstrom @ n_hat
+    z_min, z_max = float(z_win.min()), float(z_win.max())
+    z_l_edge = float(z_win[left_indices].max())
+    z_r_edge = float(z_win[right_indices].min())
+    z_lo_band = min(z_l_edge, z_r_edge) - mobile_half_width_angstrom
+    z_hi_band = max(z_l_edge, z_r_edge) + mobile_half_width_angstrom
+
+    mobile_mask = (
+        (z_win >= z_lo_band)
+        & (z_win <= z_hi_band)
+        & (z_win >= z_min + anchor_margin_angstrom)
+        & (z_win <= z_max - anchor_margin_angstrom)
+    )
+    if bridge_indices is not None and bridge_indices.size > 0:
+        mobile_mask[bridge_indices] = True
+    mobile_idx = np.nonzero(mobile_mask)[0]
+    if mobile_idx.size == 0:
+        return window, 0.0, 0.0, 0
+
+    # For very large windows (>1600 atoms, e.g. Al/GaN), relax inside a 16.5 A sub-window around the
+    # mobile band (>2x MACE 6 A cutoff) and copy relaxed mobile coordinates back into the full window.
+    if len(window) > 1600:
+        sub_mask = (z_win >= z_lo_band - 12.0) & (z_win <= z_hi_band + 12.0)
+        sub_mask[mobile_idx] = True
+        sub_ids = np.nonzero(sub_mask)[0]
+        sub_struct = AtomStructure(
+            window.lattice_angstrom,
+            window.positions_angstrom[sub_ids].copy(),
+            tuple(window.symbols[i] for i in sub_ids),
+            window.pbc,
+        )
+        sub_map = {int(orig): loc for loc, orig in enumerate(sub_ids)}
+        sub_mobile = np.array([sub_map[int(i)] for i in mobile_idx], dtype=np.intp)
+    else:
+        sub_ids = np.arange(len(window), dtype=np.intp)
+        sub_struct = window
+        sub_mobile = mobile_idx
+
+    f0 = engine.evaluate(sub_struct).forces_ev_angstrom
+    fmax_init = float(np.max(np.linalg.norm(f0[sub_mobile], axis=1)))
+    if fmax_init <= force_trigger_ev_angstrom or max_steps <= 0:
+        return window, fmax_init, fmax_init, 0
+
+    base_pos = sub_struct.positions_angstrom.copy()
+    x0 = base_pos[sub_mobile].ravel()
+    bounds = list(zip(x0 - max_disp_angstrom, x0 + max_disp_angstrom, strict=True))
+
+    def fun_grad(x: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        trial = base_pos.copy()
+        trial[sub_mobile] = x.reshape(-1, 3)
+        res = engine.evaluate(AtomStructure(sub_struct.lattice_angstrom, trial, sub_struct.symbols, sub_struct.pbc))
+        f_mob = res.forces_ev_angstrom[sub_mobile]
+        return res.energy_ev, -f_mob.ravel()
+
+    opt = minimize(
+        fun_grad,
+        x0,
+        method="L-BFGS-B",
+        jac=True,
+        bounds=bounds,
+        options={"maxiter": max_steps, "gtol": fmax_tol_ev_angstrom / math.sqrt(3.0), "ftol": 1e-12},
+    )
+    fmax_final = float(np.max(np.linalg.norm(opt.jac.reshape(-1, 3), axis=1)))
+    new_full_pos = window.positions_angstrom.copy()
+    new_full_pos[mobile_idx] = opt.x.reshape(-1, 3)
+    relaxed = AtomStructure(window.lattice_angstrom, new_full_pos, window.symbols, window.pbc, dict(window.info))
+    return relaxed, fmax_init, fmax_final, int(opt.nit)
+
+def compute_interface_stiffness_with_anharmonicity(
     window: AtomStructure,
     engine: ForceEngine,
     normal: NDArray[np.float64],
@@ -721,32 +862,40 @@ def compute_interface_stiffness(
     bridge_indices: NDArray[np.intp] | None = None,
     *,
     delta_angstrom: float = 0.02,
-) -> tuple[float, float]:
-    """Compute interfacial normal and shear stiffness (K_perp, K_par) in N/m^3.
+    f0_ev_angstrom: NDArray[np.float64] | None = None,
+) -> tuple[float, float, float]:
+    """Compute interfacial normal/shear stiffness (K_perp, K_par) in N/m^3 and normal cubic K_3 in N/m^4.
 
-    Uses 6 central-difference rigid-shift force evaluations for a bare interface, or exact
-    3-block static condensation (12 force evaluations) when an ultra-thin adhesion bridge is present.
+    Uses 6 central-difference rigid-shift force evaluations for a bare interface (plus F(0) when
+    not supplied) to extract K_3 = -(F(+d) + F(-d) - 2*F(0)) / (A * d^2), or exact 3-block static
+    condensation (12 force evaluations) when an ultra-thin adhesion bridge is present.
     """
     n_hat, e1, e2 = _orthonormal_frame(normal)
     has_bridge = bridge_indices is not None and bridge_indices.size > 0
+    f0 = f0_ev_angstrom if f0_ev_angstrom is not None else engine.evaluate(window).forces_ev_angstrom
+    delta_m = delta_angstrom * _ANGSTROM_TO_M
+    k3_normal = 0.0
 
-    def stiffness_along(direction: NDArray[np.float64]) -> float:
-        if not has_bridge:
-            k_val = _rigid_shift_stiffness_component(
-                window, engine, right_indices, right_indices, direction, area_m2, delta_angstrom, sign=-1.0
-            )
-            return max(k_val, 0.0)
-        # Exact 3-block (L, M, R) static condensation:
-        # Cut A: shift R by +-delta -> measures k_LR (force on L) and k_MR + k_LR (restoring force on R).
+    def stiffness_along(direction: NDArray[np.float64], record_k3: bool = False) -> float:
+        nonlocal k3_normal
         pos_rp = window.positions_angstrom.copy()
         pos_rm = window.positions_angstrom.copy()
         pos_rp[right_indices] += delta_angstrom * direction
         pos_rm[right_indices] -= delta_angstrom * direction
         f_rp = engine.evaluate(AtomStructure(window.lattice_angstrom, pos_rp, window.symbols, window.pbc)).forces_ev_angstrom
         f_rm = engine.evaluate(AtomStructure(window.lattice_angstrom, pos_rm, window.symbols, window.pbc)).forces_ev_angstrom
-        denom = 2.0 * area_m2 * delta_angstrom * _ANGSTROM_TO_M
+        fr_p = float(np.dot(f_rp[right_indices].sum(axis=0), direction)) * _EV_A_TO_N
+        fr_m = float(np.dot(f_rm[right_indices].sum(axis=0), direction)) * _EV_A_TO_N
+        if record_k3:
+            fr_0 = float(np.dot(f0[right_indices].sum(axis=0), direction)) * _EV_A_TO_N
+            k3_normal = -(fr_p + fr_m - 2.0 * fr_0) / (area_m2 * delta_m**2)
+        denom = 2.0 * area_m2 * delta_m
+        if not has_bridge:
+            return max(-(fr_p - fr_m) / denom, 0.0)
+        # Exact 3-block (L, M, R) static condensation:
+        # Cut A: shift R by +-delta -> measures k_LR (force on L) and k_MR + k_LR (restoring force on R).
         k_lr = float(np.dot(f_rp[left_indices].sum(axis=0) - f_rm[left_indices].sum(axis=0), direction)) * _EV_A_TO_N / denom
-        k_r_tot = -float(np.dot(f_rp[right_indices].sum(axis=0) - f_rm[right_indices].sum(axis=0), direction)) * _EV_A_TO_N / denom
+        k_r_tot = -(fr_p - fr_m) / denom
         k_mr = k_r_tot - k_lr
 
         # Cut B: shift L by +-delta -> measures k_LM + k_LR (restoring force on L).
@@ -758,6 +907,49 @@ def compute_interface_stiffness(
         k_lr = max(k_lr, 0.0)
         k_lm = max(k_lm, 0.0)
         k_mr = max(k_mr, 0.0)
+        series = (k_lm * k_mr / (k_lm + k_mr)) if (k_lm > 0.0 and k_mr > 0.0) else 0.0
+        return k_lr + series
+
+    k_perp = stiffness_along(n_hat, record_k3=True)
+    k_par = 0.5 * (stiffness_along(e1) + stiffness_along(e2))
+    return float(k_perp), float(k_par), float(k3_normal)
+
+def compute_interface_stiffness(
+    window: AtomStructure,
+    engine: ForceEngine,
+    normal: NDArray[np.float64],
+    area_m2: float,
+    left_indices: NDArray[np.intp],
+    right_indices: NDArray[np.intp],
+    bridge_indices: NDArray[np.intp] | None = None,
+    *,
+    delta_angstrom: float = 0.02,
+) -> tuple[float, float]:
+    """Compute interfacial normal and shear stiffness (K_perp, K_par) in N/m^3."""
+    n_hat, e1, e2 = _orthonormal_frame(normal)
+    has_bridge = bridge_indices is not None and bridge_indices.size > 0
+
+    def stiffness_along(direction: NDArray[np.float64]) -> float:
+        if not has_bridge:
+            k_val = _rigid_shift_stiffness_component(
+                window, engine, right_indices, right_indices, direction, area_m2, delta_angstrom, sign=-1.0
+            )
+            return max(k_val, 0.0)
+        pos_rp = window.positions_angstrom.copy()
+        pos_rm = window.positions_angstrom.copy()
+        pos_rp[right_indices] += delta_angstrom * direction
+        pos_rm[right_indices] -= delta_angstrom * direction
+        f_rp = engine.evaluate(AtomStructure(window.lattice_angstrom, pos_rp, window.symbols, window.pbc)).forces_ev_angstrom
+        f_rm = engine.evaluate(AtomStructure(window.lattice_angstrom, pos_rm, window.symbols, window.pbc)).forces_ev_angstrom
+        denom = 2.0 * area_m2 * delta_angstrom * _ANGSTROM_TO_M
+        k_lr = float(np.dot(f_rp[left_indices].sum(axis=0) - f_rm[left_indices].sum(axis=0), direction)) * _EV_A_TO_N / denom
+        k_r_tot = -float(np.dot(f_rp[right_indices].sum(axis=0) - f_rm[right_indices].sum(axis=0), direction)) * _EV_A_TO_N / denom
+        k_mr = k_r_tot - k_lr
+        k_l_tot = _rigid_shift_stiffness_component(
+            window, engine, left_indices, left_indices, direction, area_m2, delta_angstrom, sign=-1.0
+        )
+        k_lm = k_l_tot - k_lr
+        k_lr, k_lm, k_mr = max(k_lr, 0.0), max(k_lm, 0.0), max(k_mr, 0.0)
         series = (k_lm * k_mr / (k_lm + k_mr)) if (k_lm > 0.0 and k_mr > 0.0) else 0.0
         return k_lr + series
 
@@ -921,6 +1113,12 @@ class FeatureCache:
                     "roughness_m": itf.roughness_m,
                     "mismatch_length_m": itf.mismatch_length_m,
                     "label": itf.label,
+                    "is_virtual_self": itf.is_virtual_self,
+                    "fmax_init_ev_angstrom": itf.fmax_init_ev_angstrom,
+                    "fmax_final_ev_angstrom": itf.fmax_final_ev_angstrom,
+                    "relax_steps": itf.relax_steps,
+                    "k3_normal_n_m4": itf.k3_normal_n_m4,
+                    "gamma_int": itf.gamma_int,
                 }
                 for itf in interfaces
             ],
@@ -974,6 +1172,12 @@ class FeatureCache:
                 roughness_m=itf["roughness_m"],
                 mismatch_length_m=itf["mismatch_length_m"],
                 label=itf["label"],
+                is_virtual_self=bool(itf.get("is_virtual_self", False)),
+                fmax_init_ev_angstrom=itf.get("fmax_init_ev_angstrom"),
+                fmax_final_ev_angstrom=itf.get("fmax_final_ev_angstrom"),
+                relax_steps=int(itf.get("relax_steps", 0)),
+                k3_normal_n_m4=itf.get("k3_normal_n_m4"),
+                gamma_int=itf.get("gamma_int"),
             )
             for itf in payload["interfaces"]
         ]
@@ -995,6 +1199,7 @@ def extract_stack_features(
     bin_width_thz: float = 0.1,
     crop_half_width_angstrom: float | None = 24.0,
     delta_angstrom: float = 0.02,
+    relax_interface: bool = True,
     cache: FeatureCache | None = None,
 ) -> tuple[list[InterfaceData], list[InterlayerData]]:
     """Compute (or load from disk cache) all bulk and interface features for a segmented stack."""
@@ -1004,8 +1209,8 @@ def extract_stack_features(
         for layer in stack.layers
     )
     cache_key = (
-        f"v2|{stack.structure.content_hash()}|{override_sig}|{engine.name}|"
-        f"{mesh_numbers}|{bin_width_thz}|{crop_half_width_angstrom}|{delta_angstrom}"
+        f"v4|{stack.structure.content_hash()}|{override_sig}|{engine.name}|"
+        f"{mesh_numbers}|{bin_width_thz}|{crop_half_width_angstrom}|{delta_angstrom}|{relax_interface}"
     )
     if cache is not None:
         cached = cache.load_stack_features(cache_key)
@@ -1043,6 +1248,11 @@ def extract_stack_features(
     for itf in stack.interfaces:
         left_bulk = bulks[itf.left_layer_index]
         right_bulk = bulks[itf.right_layer_index]
+        fmax_init: float | None = None
+        fmax_final: float | None = None
+        relax_steps = 0
+        k3_normal: float | None = None
+        gamma_int: float | None = None
         if itf.is_virtual_self:
             k_perp = left_bulk.bulk_stiffness_normal_n_m3
             k_par = left_bulk.bulk_stiffness_shear_n_m3
@@ -1051,7 +1261,11 @@ def extract_stack_features(
             window, local_l, local_r, local_b = crop_interface_window(
                 stack, itf, half_width_angstrom=effective_crop
             )
-            k_perp, k_par = compute_interface_stiffness(
+            if relax_interface:
+                window, fmax_init, fmax_final, relax_steps = relax_interface_window(
+                    window, engine, stack.normal, local_l, local_r, local_b
+                )
+            k_perp, k_par, k3_normal = compute_interface_stiffness_with_anharmonicity(
                 window,
                 engine,
                 stack.normal,
@@ -1061,6 +1275,10 @@ def extract_stack_features(
                 local_b,
                 delta_angstrom=delta_angstrom,
             )
+            d_l = (left_bulk.atomic_volume_m3 ** (1.0 / 3.0)) if left_bulk.atomic_volume_m3 else 2.5e-10
+            d_r = (right_bulk.atomic_volume_m3 ** (1.0 / 3.0)) if right_bulk.atomic_volume_m3 else 2.5e-10
+            d_int = 0.5 * (d_l + d_r)
+            gamma_int = float(abs(k3_normal) * d_int / k_perp) if k_perp > 0.0 else 0.0
         interfaces.append(
             InterfaceData(
                 left=left_bulk,
@@ -1070,6 +1288,12 @@ def extract_stack_features(
                 roughness_m=itf.roughness_m,
                 mismatch_length_m=itf.mismatch_length_m,
                 label=itf.label,
+                is_virtual_self=itf.is_virtual_self,
+                fmax_init_ev_angstrom=fmax_init,
+                fmax_final_ev_angstrom=fmax_final,
+                relax_steps=relax_steps,
+                k3_normal_n_m4=k3_normal,
+                gamma_int=gamma_int,
             )
         )
 

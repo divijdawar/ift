@@ -13,10 +13,13 @@ from model.transport import (
     InterfaceData,
     InterlayerData,
     bulk_metal_g_ep,
+    bulk_metal_kappa,
+    bulk_metal_z_e,
     debye_bulk_data,
     mode_heat_capacity,
     polarization_flux_weights,
     single_interface_conductance,
+    slack_crystalline_kappa,
     stack_conductance,
 )
 
@@ -69,15 +72,16 @@ def test_perfect_crystal_smoothly_recovers_ballistic_limit_without_special_branc
     params = UniversalParams(c_eta=2.5, c_k=0.5, alpha_inel=1.5)
     temps = np.array([30.0, 300.0, 700.0])
     # Finite bulk stiffness (NOT infinity) equals interface stiffness -> excess compliance vanishes smoothly.
-    itf = InterfaceData(
+    itf_virtual = InterfaceData(
         left=al,
         right=al,
         k_normal_n_m3=al.bulk_stiffness_normal_n_m3,
         k_shear_n_m3=al.bulk_stiffness_shear_n_m3,
         roughness_m=0.0,
         mismatch_length_m=0.0,
+        is_virtual_self=True,
     )
-    res = single_interface_conductance(itf, temps, params)
+    res = single_interface_conductance(itf_virtual, temps, params)
     # Exact ballistic conductance matches acoustic_amm(al, al) (both integrate omega^2 * C_mode over [0, omega_D]).
     expected_ballistic = acoustic_amm(al.solid, al.solid, temps, al.omega_max_rad_s)["g_w_m2_k"]
 
@@ -88,6 +92,44 @@ def test_perfect_crystal_smoothly_recovers_ballistic_limit_without_special_branc
     np.testing.assert_allclose(res["g_inelastic_w_m2_k"] / res["g_elastic_w_m2_k"], 0.0, atol=1e-12)
     assert np.all(np.isinf(res["g_ep_w_m2_k"]))
     np.testing.assert_allclose(res["g_w_m2_k"], expected_ballistic, rtol=5e-4, atol=0.0)
+    np.testing.assert_array_equal(res["r_kapitza_m2_k_w"], 0.0)
+
+    # Without is_virtual_self, intrinsic 4-probe Kapitza resistance vanishes smoothly (R_K = 0, G_2p = ballistic).
+    itf_real = InterfaceData(
+        left=al,
+        right=al,
+        k_normal_n_m3=al.bulk_stiffness_normal_n_m3,
+        k_shear_n_m3=al.bulk_stiffness_shear_n_m3,
+    )
+    res_real = single_interface_conductance(itf_real, temps, params)
+    np.testing.assert_allclose(res_real["g_phonon_2p_w_m2_k"], expected_ballistic, rtol=5e-4, atol=0.0)
+    np.testing.assert_array_equal(res_real["r_kapitza_m2_k_w"], 0.0)
+    assert np.all(np.isinf(res_real["g_phonon_w_m2_k"]))
+
+def test_four_probe_continuity_and_pointwise_temperature_independence():
+    # Regression for Issue A: intrinsic R_kapitza shrinks continuously to 0 as K -> K_bulk
+    # (never jumping back to 1/G_b) and G(T) at one temperature never depends on sibling temperatures.
+    bulks = _sample_bulks()
+    si = bulks["Si"]
+    params = UniversalParams(c_eta=1.0, c_k=1.0, alpha_inel=0.0)
+    k_n0, k_s0 = si.bulk_stiffness_normal_n_m3, si.bulk_stiffness_shear_n_m3
+
+    # Sweep interfacial stiffness monotonically up to bulk stiffness (transmission -> 100%).
+    r_seq = []
+    for frac in (0.2, 0.5, 0.9, 0.99, 0.999, 1.0):
+        itf = InterfaceData(si, si, k_normal_n_m3=frac * k_n0, k_shear_n_m3=frac * k_s0)
+        res = single_interface_conductance(itf, [300.0], params)
+        r_seq.append(float(res["r_kapitza_m2_k_w"][0]))
+    for r_prev, r_next in zip(r_seq[:-1], r_seq[1:], strict=True):
+        assert r_next < r_prev
+    assert r_seq[-1] == 0.0
+
+    # Pointwise independence: 300 K result must be invariant whether evaluated alone or alongside 2 K / 700 K.
+    itf_near = InterfaceData(si, si, k_normal_n_m3=0.999999 * k_n0, k_shear_n_m3=0.999999 * k_s0)
+    single_300 = single_interface_conductance(itf_near, [300.0], params)
+    multi_300 = single_interface_conductance(itf_near, [2.0, 300.0, 700.0], params)
+    assert single_300["g_w_m2_k"][0] == pytest.approx(multi_300["g_w_m2_k"][1], rel=1e-13)
+    assert single_300["r_kapitza_m2_k_w"][0] == pytest.approx(multi_300["r_kapitza_m2_k_w"][1], rel=1e-13)
 
 def test_vacuum_gap_conducts_zero_heat():
     bulks = _sample_bulks()
@@ -163,7 +205,7 @@ def test_three_phonon_inelastic_cap_ignores_modes_above_twice_soft_cutoff():
     base = single_interface_conductance(InterfaceData(cu, diamond, mismatch_length_m=0.8e-10), [300.0, 700.0], params)
     mod = single_interface_conductance(InterfaceData(cu, diamond_mod, mismatch_length_m=0.8e-10), [300.0, 700.0], params)
     np.testing.assert_allclose(base["g_ceil_w_m2_k"], mod["g_ceil_w_m2_k"], rtol=1e-12)
-    np.testing.assert_allclose(base["g_w_m2_k"], mod["g_w_m2_k"], rtol=1e-12)
+    np.testing.assert_allclose(base["g_phonon_2p_w_m2_k"], mod["g_phonon_2p_w_m2_k"], rtol=1e-12)
     assert centers_d.size == phi_mod.size
 
 def test_cryogenic_t3_scaling_preserved_with_inelasticity():
@@ -201,17 +243,17 @@ def test_analytic_limits_match_existing_amm_and_dmm_benchmarks():
     bulks = _sample_bulks()
     al, si = bulks["Al"], bulks["Si"]
 
-    # 1. Low-T smooth limit matches benchmarks.amm.acoustic_amm.
+    # 1. Low-T smooth 2-probe limit matches benchmarks.amm.acoustic_amm.
     omega_cut = min(al.omega_max_rad_s, si.omega_max_rad_s)
     amm_ref = acoustic_amm(al.solid, si.solid, [5.0], omega_cut)["g_w_m2_k"][0]
     smooth = single_interface_conductance(
         InterfaceData(al, si, k_normal_n_m3=math.inf, k_shear_n_m3=math.inf, roughness_m=0.0, mismatch_length_m=0.0),
         [5.0],
         UniversalParams(c_eta=0.0, c_k=1.0, alpha_inel=0.0),
-    )["g_phonon_w_m2_k"][0]
+    )["g_phonon_2p_w_m2_k"][0]
     assert smooth == pytest.approx(amm_ref, rel=2e-2)
 
-    # 2. Pure diffuse limit (large c_eta * eta_eff, B=1, alpha_inel=0) matches benchmarks.dmm.elastic_dmm.
+    # 2. Pure diffuse 2-probe limit (large c_eta * eta_eff, B=1, alpha_inel=0) matches benchmarks.dmm.elastic_dmm.
     mesh_a = {
         "material_id": "A",
         "qpoints": np.array([[0.1, 0.0, 0.0], [0.2, 0.0, 0.0]]),
@@ -236,7 +278,7 @@ def test_analytic_limits_match_existing_amm_and_dmm_benchmarks():
         [80.0, 300.0],
         UniversalParams(c_eta=10.0, c_k=1.0, alpha_inel=0.0),
     )
-    np.testing.assert_allclose(diffuse["g_w_m2_k"], dmm_ref["g_w_m2_k"], rtol=1e-12)
+    np.testing.assert_allclose(diffuse["g_phonon_2p_w_m2_k"], dmm_ref["g_w_m2_k"], rtol=1e-12)
 
 def test_stack_conductance_combines_interfaces_and_interlayers_in_series():
     bulks = _sample_bulks()
@@ -262,6 +304,9 @@ def test_stack_conductance_combines_interfaces_and_interlayers_in_series():
     expected_r = r1 + r2 + 10e-9 / 20.0
     assert stack_out["r_k_m2_k_w"][0] == pytest.approx(expected_r, rel=1e-12)
     assert stack_out["g_w_m2_k"][0] == pytest.approx(1.0 / expected_r, rel=1e-12)
+    assert stack_out["r_boundary_m2_k_w"][0] == pytest.approx(r1 + r2, rel=1e-12)
+    assert stack_out["g_boundary_w_m2_k"][0] == pytest.approx(1.0 / (r1 + r2), rel=1e-12)
+    assert stack_out["g_boundary_w_m2_k"][0] > stack_out["g_w_m2_k"][0]
 
 def test_crystalline_interlayers_use_slack_not_glass_conductivity():
     # Regression for Fix 1: crystalline Ge/TiC interlayers must NOT use Cahill-Pohl glass kappa_min.
@@ -299,3 +344,87 @@ def test_compound_metal_g_ep_does_not_alias_pure_elemental_metal():
     assert g_ep_tic == pytest.approx(math.sqrt(4.5e17 * 12.0), rel=1e-6)
     assert abs(g_ep_tic - g_ep_ti) / g_ep_ti > 0.15
     assert abs(g_ep_vc - g_ep_v) / g_ep_v > 0.10
+
+def test_four_probe_and_matthiessen_g_ep_remove_high_temperature_al_ceiling():
+    # Regression for high-T Al/Si ceiling: 4-probe Kapitza conversion + Matthiessen G_ep
+    # allow Al/Si at 705 K to exceed 532 MW/(m^2 K) with a positive 300 -> 705 K slope.
+    bulks = _sample_bulks()
+    al, si = bulks["Al"], bulks["Si"]
+    temps = np.array([300.0, 500.0, 705.0])
+
+    # Matthiessen Al G_ep stays ~1000 MW/(m^2 K) at 705 K (not ~799 from pure 1/T decay).
+    g_ep_al = bulk_metal_g_ep(al, temps) / 1e6
+    assert g_ep_al[0] == pytest.approx(1192.0, rel=1e-2)
+    assert g_ep_al[2] > 950.0
+    assert g_ep_al[2] < g_ep_al[0]
+
+    itf = InterfaceData(al, si, k_normal_n_m3=math.inf, k_shear_n_m3=math.inf, mismatch_length_m=0.8e-10)
+    res = single_interface_conductance(itf, temps, UniversalParams(c_eta=2.5, c_k=1.0, alpha_inel=0.4))
+
+    # Exact Landry-McGaughey 4-probe identity: 1/G_ph_4p = 1/G_ph_2p - 0.5*(1/G_bal_A + 1/G_bal_B).
+    expected_r4p = 1.0 / res["g_phonon_2p_w_m2_k"] - 0.5 * (
+        1.0 / res["g_bal_left_w_m2_k"] + 1.0 / res["g_bal_right_w_m2_k"]
+    )
+    np.testing.assert_allclose(res["g_phonon_w_m2_k"], 1.0 / expected_r4p, rtol=1e-12)
+    # High-T conductance rises above 300 K and comfortably exceeds Li et al.'s 532 MW/(m^2 K) at 705 K.
+    g_mw = res["g_w_m2_k"] / 1e6
+    assert g_mw[2] > g_mw[0]
+    assert g_mw[2] > 550.0
+
+def test_metal_metal_parallel_g_ee_enhances_contact_and_vanishes_at_vacuum():
+    # Regression for metal/metal electronic transport: parallel EDMM G_ee enhances bonded
+    # Cu/TiC and Au/Ti contacts, is symmetric under side swap, and vanishes at a vacuum gap.
+    bulks = _sample_bulks()
+    cu, tic, au = bulks["Cu"], bulks["TiC"], bulks["Au"]
+    ti = debye_bulk_data("Ti", IsotropicSolid(4506.0, 6070.0, 3125.0), 5.66e28, is_metal=True, composition={"Ti": 1.0})
+    temps = np.array([100.0, 300.0, 700.0])
+
+    assert bulk_metal_z_e(cu, temps)[1] > 1e9
+    res_ab = single_interface_conductance(InterfaceData(cu, tic, mismatch_length_m=0.6e-10), temps)
+    res_ba = single_interface_conductance(InterfaceData(tic, cu, mismatch_length_m=0.6e-10), temps)
+    np.testing.assert_allclose(res_ab["g_ee_w_m2_k"], res_ba["g_ee_w_m2_k"], rtol=1e-12)
+    np.testing.assert_allclose(res_ab["g_w_m2_k"], res_ba["g_w_m2_k"], rtol=1e-12)
+    assert np.all(res_ab["g_ee_w_m2_k"] > 0.0)
+    assert np.all(res_ab["g_w_m2_k"] > res_ab["g_phonon_w_m2_k"])
+    assert res_ab["g_ee_w_m2_k"][2] > res_ab["g_ee_w_m2_k"][1] > res_ab["g_ee_w_m2_k"][0]
+
+    # Au/Ti metal/metal contact has strong electronic conductance (~5 GW/(m^2 K) at 300 K).
+    res_auti = single_interface_conductance(InterfaceData(au, ti, mismatch_length_m=0.5e-10), [300.0])
+    assert res_auti["g_ee_w_m2_k"][0] > 3e9
+
+    # Vacuum gap (K = 0) shuts off BOTH phonon and electronic transmission completely.
+    vac = single_interface_conductance(InterfaceData(cu, tic, k_normal_n_m3=0.0, k_shear_n_m3=0.0), temps)
+    np.testing.assert_array_equal(vac["g_ee_w_m2_k"], 0.0)
+    np.testing.assert_array_equal(vac["g_w_m2_k"], 0.0)
+
+def test_slack_absolute_reference_no_primitive_cell_double_counting_and_metal_kappa():
+    # Regression for Issue B (Morelli-Slack Theta_D^3 / n^(2/3), not n^(5/3)) and Issue E (metallic interlayer kappa).
+    t300 = np.array([300.0])
+    # Exact Morelli & Slack (2006) reference inputs: Diamond (n=2), Si (n=2), Ge (n=2).
+    edges = np.array([0.0, 1e13])
+    phi = np.array([1.0])
+    diamond = BulkThermalData(
+        "C", IsotropicSolid(3515.0, 18000.0, 12300.0), edges, phi,
+        debye_temperature_k=2250.0, omega_max_rad_s=1e13, is_metal=False,
+        is_crystalline=True, primitive_atoms=2, atomic_volume_m3=(1.783e-10) ** 3,
+    )
+    si = BulkThermalData(
+        "Si", IsotropicSolid(2329.0, 8433.0, 5843.0), edges, phi,
+        debye_temperature_k=645.0, omega_max_rad_s=1e13, is_metal=False,
+        is_crystalline=True, primitive_atoms=2, atomic_volume_m3=(2.715e-10) ** 3,
+    )
+    ge = BulkThermalData(
+        "Ge", IsotropicSolid(5323.0, 5400.0, 3550.0), edges, phi,
+        debye_temperature_k=374.0, omega_max_rad_s=1e13, is_metal=False,
+        is_crystalline=True, primitive_atoms=2, atomic_volume_m3=(2.829e-10) ** 3,
+    )
+    assert slack_crystalline_kappa(diamond, t300, gruneisen=0.90)[0] == pytest.approx(2163.0, rel=2e-2)
+    assert slack_crystalline_kappa(si, t300, gruneisen=1.06)[0] == pytest.approx(129.4, rel=2e-2)
+    assert slack_crystalline_kappa(ge, t300, gruneisen=1.06)[0] == pytest.approx(68.0, rel=2e-2)
+
+    # Metallic interlayers (crystalline TiC, disordered 22 A Ti film) include electronic kappa instead of glass kappa_min.
+    tic = _sample_bulks()["TiC"]
+    ti_am = debye_bulk_data("Ti", IsotropicSolid(4506.0, 6070.0, 3125.0), 5.66e28, is_metal=True, is_crystalline=False, composition={"Ti": 1.0})
+    assert tic.evaluate_kappa(t300)[0] == pytest.approx(21.0, rel=5e-2)
+    assert ti_am.evaluate_kappa(t300)[0] > 5.0
+    assert bulk_metal_kappa(ti_am, t300)[0] == pytest.approx(21.9 * 0.35, rel=5e-2)

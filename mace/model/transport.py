@@ -66,6 +66,72 @@ COMPOUND_EP_TABLE: dict[str, tuple[float, float]] = {
     "ZrN": (5.0e17, 10.0),
 }
 
+# Fraction of 300 K lattice thermal resistivity from T-independent electron-phonon scattering
+# (Wang et al. PRB 2016; Tong et al. PRB 2019). Noble metals are Umklapp-dominated (~0.25);
+# polyvalent/transition metals and metallic carbides/nitrides are e-p dominated (~0.60-0.65).
+METAL_EP_RESISTIVITY_FRAC: dict[str, float] = {
+    "Ag": 0.20,
+    "Al": 0.65,
+    "Au": 0.20,
+    "Cu": 0.30,
+}
+
+# Electronic Sommerfeld coefficient times Fermi velocity: gamma * v_F in W / (m^2 K^2),
+# giving Z_e(T) = (1/4) * (gamma * v_F) * T for electronic diffuse mismatch (Gundrum et al. PRB 2005).
+METAL_GAMMA_VF_TABLE: dict[str, float] = {
+    "Ag": 8.8e7,
+    "Al": 2.74e8,
+    "Au": 9.9e7,
+    "Co": 5.3e8,
+    "Cr": 1.75e8,
+    "Cu": 1.52e8,
+    "Fe": 5.6e8,
+    "Hf": 1.5e8,
+    "Ir": 2.8e8,
+    "Mg": 1.6e8,
+    "Mo": 2.0e8,
+    "Nb": 4.5e8,
+    "Ni": 6.4e8,
+    "Pb": 2.5e8,
+    "Pd": 6.4e8,
+    "Pt": 5.2e8,
+    "Rh": 3.5e8,
+    "Ru": 2.8e8,
+    "Sn": 1.7e8,
+    "Ta": 4.1e8,
+    "Ti": 2.2e8,
+    "V": 4.5e8,
+    "W": 1.29e8,
+    "Zn": 1.1e8,
+    "Zr": 1.6e8,
+}
+
+COMPOUND_GAMMA_VF_TABLE: dict[str, float] = {
+    "HfC": 2.5e7,
+    "NbC": 4.0e7,
+    "TaC": 3.5e7,
+    "TiB2": 5.0e7,
+    "TiC": 3.0e7,
+    "TiN": 7.5e7,
+    "WC": 4.5e7,
+    "ZrC": 3.0e7,
+    "ZrN": 7.0e7,
+}
+
+# Room-temperature total (electronic + lattice) bulk thermal conductivity kappa(300 K) in W/(m K)
+# for metallic interlayers (CRC Handbook / Pierson refractory carbides & nitrides).
+METAL_KAPPA_300K: dict[str, float] = {
+    "Ag": 429.0, "Al": 237.0, "Au": 317.0, "Co": 100.0, "Cr": 93.7, "Cu": 401.0,
+    "Fe": 80.2, "Hf": 23.0, "Ir": 147.0, "Mg": 156.0, "Mo": 138.0, "Nb": 53.7,
+    "Ni": 90.9, "Pb": 35.3, "Pd": 71.8, "Pt": 71.6, "Rh": 150.0, "Ru": 117.0,
+    "Sn": 66.6, "Ta": 57.5, "Ti": 21.9, "V": 30.7, "W": 173.0, "Zn": 116.0, "Zr": 22.7,
+}
+
+COMPOUND_KAPPA_300K: dict[str, float] = {
+    "HfC": 20.0, "NbC": 14.0, "TaC": 22.0, "TiB2": 60.0,
+    "TiC": 21.0, "TiN": 29.0, "WC": 84.0, "ZrC": 20.5, "ZrN": 20.5,
+}
+
 def checked_temperatures(temperatures_k: ArrayLike) -> NDArray[np.float64]:
     """Return a validated 1D float64 array of positive temperatures in kelvin."""
     try:
@@ -219,8 +285,9 @@ class BulkThermalData:
     def evaluate_kappa(self, temperatures_k: NDArray[np.float64]) -> NDArray[np.float64]:
         """Evaluate bulk thermal conductivity kappa(T) in W/(m K).
 
-        Amorphous/disordered layers use Cahill-Pohl kappa_min(T); crystalline layers use Slack
-        Umklapp conductivity (floored by kappa_min) so thin crystals are never treated as glass.
+        Metallic interlayers include electronic thermal conductivity; amorphous non-metals use
+        Cahill-Pohl kappa_min(T); crystalline non-metals use Slack Umklapp conductivity floored
+        by kappa_min(T).
         """
         if callable(self.kappa_w_m_k):
             values = np.asarray(self.kappa_w_m_k(temperatures_k), dtype=float)
@@ -234,6 +301,8 @@ class BulkThermalData:
             return np.full_like(temperatures_k, val)
         n_dens = None if self.atomic_volume_m3 is None else (1.0 / self.atomic_volume_m3)
         k_min = cahill_pohl_kappa(self.solid, self.debye_temperature_k, temperatures_k, number_density_m3=n_dens)
+        if self.is_metal:
+            return np.maximum(bulk_metal_kappa(self, temperatures_k), k_min)
         if not self.is_crystalline:
             return k_min
         return np.maximum(slack_crystalline_kappa(self, temperatures_k), k_min)
@@ -249,6 +318,12 @@ class InterfaceData:
     roughness_m: float = 0.0
     mismatch_length_m: float = 0.0
     label: str = ""
+    is_virtual_self: bool = False
+    fmax_init_ev_angstrom: float | None = None
+    fmax_final_ev_angstrom: float | None = None
+    relax_steps: int = 0
+    k3_normal_n_m4: float | None = None
+    gamma_int: float | None = None
 
     def __post_init__(self) -> None:
         k_n = _checked_positive_or_inf(self.k_normal_n_m3, "k_normal_n_m3", allow_zero=True)
@@ -295,13 +370,47 @@ def slack_crystalline_kappa(
         v_atom_m3 = (6.0 * np.pi**2) / max((omega_d / c_d) ** 3, 1e20)
     delta_angstrom = (v_atom_m3 ** (1.0 / 3.0)) * 1e10
     mean_mass_amu = (bulk.solid.density_kg_m3 * v_atom_m3) / 1.66053906660e-27
-    # Acoustic Debye temperature for Slack scales as Theta_D / N_prim^(1/3) for multi-atom cells.
-    theta_a = bulk.debye_temperature_k / (bulk.primitive_atoms ** (1.0 / 3.0))
+    # Morelli-Slack form: kappa_L = A(gamma) * M_bar * Theta_D^3 * delta / (gamma^2 * n^(2/3) * T),
+    # equivalently A(gamma) * M_bar * Theta_a^3 * delta * n^(1/3) / (gamma^2 * T) with Theta_a = Theta_D / n^(1/3).
     prefactor = 2.43e-6 / (1.0 - 0.514 / gruneisen + 0.228 / (gruneisen**2))
-    kappa_l = prefactor * mean_mass_amu * (theta_a**3) * delta_angstrom / (
+    kappa_l = prefactor * mean_mass_amu * (bulk.debye_temperature_k**3) * delta_angstrom / (
         (gruneisen**2) * (bulk.primitive_atoms ** (2.0 / 3.0)) * temperatures_k
     )
     return kappa_l
+
+def bulk_metal_kappa(bulk: BulkThermalData, temperatures_k: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return bulk metallic thermal conductivity kappa(T) in W/(m K) including electronic transport.
+
+    Uses Wiedemann-Franz T-independence above ~Theta_D/3 (with smooth low-T roll-off) so
+    thick metallic interlayers (e.g. 22 A Ti/Ni or 10 nm TiC) are not treated as phonon-only glass.
+    """
+    kappa_300: float | None = None
+    if bulk.name in COMPOUND_KAPPA_300K:
+        kappa_300 = COMPOUND_KAPPA_300K[bulk.name]
+    else:
+        matched: list[tuple[float, float]] = []
+        total_frac = 0.0
+        if bulk.composition:
+            total_frac = sum(max(frac, 0.0) for frac in bulk.composition.values())
+            for elem, frac in bulk.composition.items():
+                if elem in METAL_KAPPA_300K and frac > 0.0:
+                    matched.append((frac, METAL_KAPPA_300K[elem]))
+        elif bulk.name in METAL_KAPPA_300K:
+            matched.append((1.0, METAL_KAPPA_300K[bulk.name]))
+            total_frac = 1.0
+        w_sum = sum(w for w, _ in matched)
+        if matched and total_frac > 0.0 and (w_sum / total_frac) >= 0.8:
+            kappa_300 = float(math.exp(sum((w / w_sum) * math.log(v) for w, v in matched)))
+        else:
+            kappa_300 = 25.0
+    # Disordered/amorphous metallic films have shorter electron mean free path (~0.35x bulk crystal).
+    if not bulk.is_crystalline:
+        kappa_300 *= 0.35
+    theta_scale = bulk.debye_temperature_k / 5.0
+    # Electronic thermal conductivity is roughly flat above Theta_D/5 and rises modestly below it.
+    temp_scale = temperatures_k / np.sqrt(temperatures_k**2 + (0.2 * theta_scale) ** 2)
+    ref_scale = 300.0 / math.sqrt(300.0**2 + (0.2 * theta_scale) ** 2)
+    return np.full_like(temperatures_k, kappa_300) * (temp_scale / ref_scale)
 
 def cahill_pohl_kappa(
     solid: IsotropicSolid,
@@ -358,7 +467,7 @@ def debye_bulk_data(
     d_eff = number_density_m3 ** (-1.0 / 3.0)
     k_bulk_n = bulk_stiffness_normal_n_m3 if bulk_stiffness_normal_n_m3 is not None else solid.density_kg_m3 * solid.longitudinal_m_s**2 / d_eff
     k_bulk_s = bulk_stiffness_shear_n_m3 if bulk_stiffness_shear_n_m3 is not None else solid.density_kg_m3 * solid.transverse_m_s**2 / d_eff
-    if kappa_w_m_k is None and not is_crystalline:
+    if kappa_w_m_k is None and (not is_crystalline) and (not is_metal):
         kappa_w_m_k = lambda temps: cahill_pohl_kappa(solid, theta_d, temps, number_density_m3=number_density_m3)
     return BulkThermalData(
         name=name,
@@ -378,8 +487,22 @@ def debye_bulk_data(
         atomic_volume_m3=float(1.0 / number_density_m3),
     )
 
+def _metal_ep_resistivity_fraction(bulk: BulkThermalData) -> float:
+    if bulk.name in METAL_EP_RESISTIVITY_FRAC:
+        return METAL_EP_RESISTIVITY_FRAC[bulk.name]
+    if bulk.composition:
+        total = sum(max(frac, 0.0) for frac in bulk.composition.values())
+        if total > 0.0:
+            weighted = sum(max(frac, 0.0) * METAL_EP_RESISTIVITY_FRAC.get(el, 0.60) for el, frac in bulk.composition.items())
+            return float(np.clip(weighted / total, 0.15, 0.85))
+    return 0.60
+
 def bulk_metal_g_ep(bulk: BulkThermalData, temperatures_k: NDArray[np.float64]) -> NDArray[np.float64]:
-    """Return bulk metal electron-phonon conductance G_ep(T) = sqrt(g * Lambda_p(T)) in W/(m^2 K)."""
+    """Return bulk metal electron-phonon conductance G_ep(T) = sqrt(g * Lambda_p(T)) in W/(m^2 K).
+
+    Uses Matthiessen's rule for Lambda_p(T), separating T-independent electron-phonon lattice
+    resistivity from T-dependent Umklapp phonon-phonon resistivity above Theta_D / 3.
+    """
     g_val = bulk.electron_phonon_g_w_m3_k
     lam_300 = bulk.lattice_kappa_300k_w_m_k
     if g_val is None or lam_300 is None:
@@ -421,10 +544,36 @@ def bulk_metal_g_ep(bulk: BulkThermalData, temperatures_k: NDArray[np.float64]) 
                 if lam_300 is None:
                     c_d = debye_sound_speed(bulk.solid)
                     lam_300 = float(np.clip(8.0 * (c_d / 3500.0) * theta_ratio, 2.0, 35.0))
+    f_ep = _metal_ep_resistivity_fraction(bulk)
     theta_scale = bulk.debye_temperature_k / 3.0
-    temp_factor = np.sqrt((300.0**2 + theta_scale**2) / (temperatures_k**2 + theta_scale**2))
-    lambda_p = lam_300 * temp_factor
+    umklapp_ratio = np.sqrt((temperatures_k**2 + theta_scale**2) / (300.0**2 + theta_scale**2))
+    lambda_p = lam_300 / (f_ep + (1.0 - f_ep) * umklapp_ratio)
     return np.sqrt(g_val * lambda_p)
+
+def bulk_metal_z_e(bulk: BulkThermalData, temperatures_k: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return bulk electronic heat flux impedance Z_e(T) = (1/4) * gamma * v_F * T in W/(m^2 K)."""
+    gamma_vf: float | None = None
+    if bulk.name in COMPOUND_GAMMA_VF_TABLE:
+        gamma_vf = COMPOUND_GAMMA_VF_TABLE[bulk.name]
+    else:
+        matched: list[tuple[float, float]] = []
+        total_frac = 0.0
+        if bulk.composition:
+            total_frac = sum(max(frac, 0.0) for frac in bulk.composition.values())
+            for elem, frac in bulk.composition.items():
+                if elem in METAL_GAMMA_VF_TABLE and frac > 0.0:
+                    matched.append((frac, METAL_GAMMA_VF_TABLE[elem]))
+        elif bulk.name in METAL_GAMMA_VF_TABLE:
+            matched.append((1.0, METAL_GAMMA_VF_TABLE[bulk.name]))
+            total_frac = 1.0
+        w_sum = sum(w for w, _ in matched)
+        if matched and total_frac > 0.0 and (w_sum / total_frac) >= 0.8:
+            gamma_vf = float(math.exp(sum((w / w_sum) * math.log(v) for w, v in matched)))
+        else:
+            # Free-electron fallback (n_e ~ 1/v_atom) scaled for refractory/unseen metals.
+            n_m3 = 6e28 if bulk.atomic_volume_m3 is None else (1.0 / bulk.atomic_volume_m3)
+            gamma_vf = 1.5e8 * ((n_m3 / 6e28) ** (2.0 / 3.0))
+    return 0.25 * gamma_vf * temperatures_k
 
 def _excess_stiffness(k_int: float, k_bulk_a: float, k_bulk_b: float) -> float:
     if k_int == 0.0:
@@ -447,7 +596,8 @@ def _prasher_branch_factor(omega_rad_s: NDArray[np.float64], omega_k_rad_s: floa
 def _series_conductance(g_a: NDArray[np.float64], g_b: NDArray[np.float64]) -> NDArray[np.float64]:
     smaller = np.minimum(g_a, g_b)
     larger = np.maximum(g_a, g_b)
-    ratio = np.divide(smaller, larger, out=np.zeros_like(smaller), where=larger > 0.0)
+    finite_pos = (larger > 0.0) & np.isfinite(larger)
+    ratio = np.divide(smaller, larger, out=np.zeros_like(smaller), where=finite_pos)
     return np.where(smaller > 0.0, smaller / (1.0 + ratio), 0.0)
 
 def _interval_overlap_widths(
@@ -472,11 +622,19 @@ def _acoustic_low_omega_integrals(
     omega_k_t: float,
     w_l: float,
     w_t: float,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
     """Exact 48-node Gauss-Legendre integration over [0, omega_split] in the linear acoustic cone."""
     if omega_split <= 0.0:
         zeros = np.zeros_like(temperatures, dtype=float)
-        return zeros, zeros, zeros
+        return zeros, zeros, zeros, zeros, zeros, zeros, zeros
     thermal_omega = (_K_B / _HBAR) * temperatures
     half = 0.5 * np.minimum(omega_split, _DEBYE_TAIL_X * thermal_omega)
     omega = half[:, None] * (_ACOUSTIC_NODES + 1.0)
@@ -501,7 +659,22 @@ def _acoustic_low_omega_integrals(
     g_el_low = half * ((c_mode * m_el) @ _ACOUSTIC_WEIGHTS)
     g_a_gap_low = half * ((c_mode * (phi_a * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
     g_b_gap_low = half * ((c_mode * (phi_b * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
-    return g_el_low, g_a_gap_low, g_b_gap_low
+    g_bal_a_low = half * ((c_mode * phi_a) @ _ACOUSTIC_WEIGHTS)
+    g_bal_b_low = half * ((c_mode * phi_b) @ _ACOUSTIC_WEIGHTS)
+    g_bal_a_diff_low = half * ((c_mode * (phi_a - m_el)) @ _ACOUSTIC_WEIGHTS)
+    g_bal_b_diff_low = half * ((c_mode * (phi_b - m_el)) @ _ACOUSTIC_WEIGHTS)
+    return g_el_low, g_a_gap_low, g_b_gap_low, g_bal_a_low, g_bal_b_low, g_bal_a_diff_low, g_bal_b_diff_low
+
+def _normal_contact_factor(interface: InterfaceData) -> float:
+    """Dimensionless symmetric contact factor in [0, 1] for metal/metal electronic transmission."""
+    if interface.k_normal_n_m3 == 0.0:
+        return 0.0
+    inv_a = 0.0 if math.isinf(interface.left.bulk_stiffness_normal_n_m3) else 0.5 / interface.left.bulk_stiffness_normal_n_m3
+    inv_b = 0.0 if math.isinf(interface.right.bulk_stiffness_normal_n_m3) else 0.5 / interface.right.bulk_stiffness_normal_n_m3
+    inv_harm = inv_a + inv_b
+    if math.isinf(interface.k_normal_n_m3) or inv_harm == 0.0:
+        return 1.0
+    return float(min(interface.k_normal_n_m3 * inv_harm, 1.0))
 
 def single_interface_conductance(
     interface: InterfaceData,
@@ -548,7 +721,7 @@ def single_interface_conductance(
     # 4. Split Landauer integral: exact Gauss-Legendre on [0, omega_split] + discrete full-BZ above omega_split.
     omega_soft_max = min(left.omega_max_rad_s, right.omega_max_rad_s)
     omega_split = min(max(left.acoustic_cutoff_rad_s, right.acoustic_cutoff_rad_s), omega_soft_max)
-    g_el_low, g_a_gap_low, g_b_gap_low = _acoustic_low_omega_integrals(
+    g_el_low, g_a_gap_low, g_b_gap_low, g_bal_a_low, g_bal_b_low, g_bal_a_diff_low, g_bal_b_diff_low = _acoustic_low_omega_integrals(
         left,
         right,
         temperatures,
@@ -564,14 +737,16 @@ def single_interface_conductance(
     c_mode = mode_heat_capacity(centers, temperatures)
     d_omega_above = _interval_overlap_widths(edges, omega_split, float(edges[-1]))
     m_elastic = (specularity * m_smooth + (1.0 - specularity) * m_dmm) * bonding
-    g_elastic = g_el_low + c_mode @ (m_elastic * d_omega_above)
+    el_integrand = m_elastic * d_omega_above
+    g_elastic = g_el_low + c_mode @ el_integrand
+    g_bal_a = g_bal_a_low + c_mode @ (phi_a * d_omega_above)
+    g_bal_b = g_bal_b_low + c_mode @ (phi_b * d_omega_above)
 
     # 5. 3-phonon-capped (2 * omega_max_soft), bond-coupled, Debye-scaled inelastic channel.
     # Subtract elastic flux from each side's ceiling integrand before BLAS summation to prevent
     # float64 cancellation / ULP drift when g_ceil == g_elastic (e.g. identical crystals).
     omega_cap = 2.0 * omega_soft_max
     d_omega_ceil = _interval_overlap_widths(edges, omega_split, omega_cap)
-    el_integrand = m_elastic * d_omega_above
     g_a_gap = g_a_gap_low + c_mode @ (phi_a * bonding * d_omega_ceil - el_integrand)
     g_b_gap = g_b_gap_low + c_mode @ (phi_b * bonding * d_omega_ceil - el_integrand)
     g_min_gap = np.minimum(g_a_gap, g_b_gap)
@@ -581,37 +756,104 @@ def single_interface_conductance(
     f_c = debye_heat_capacity_fraction(theta_min, temperatures)
     activation = -np.expm1(-active.alpha_inel * (temperatures / theta_min) * f_c)
     g_inelastic = activation * np.maximum(g_min_gap, 0.0)
-    g_phonon = g_elastic + g_inelastic
+    g_phonon_2p = g_elastic + g_inelastic
 
-    # 6. Bulk metal electron-phonon series resistance for metal/non-metal contacts only.
+    # 6. Separate 2-probe ballistic conductance from intrinsic 4-probe Kapitza boundary resistance
+    # (Simons 1974; Landry & McGaughey PRB 2009) strictly pointwise per temperature using the
+    # cancellation-free difference:
+    #   R_kapitza = 0.5 * ((G_bal_A - G_2p)/(G_2p * G_bal_A) + (G_bal_B - G_2p)/(G_2p * G_bal_B)).
+    # Virtual self-interfaces explicitly report finite 2-probe ballistic conductance.
+    diff_a = (g_bal_a_diff_low + c_mode @ ((phi_a - m_elastic) * d_omega_above)) - g_inelastic
+    diff_b = (g_bal_b_diff_low + c_mode @ ((phi_b - m_elastic) * d_omega_above)) - g_inelastic
+    term_a = np.divide(diff_a, g_phonon_2p * g_bal_a, out=np.full_like(diff_a, np.inf), where=(g_phonon_2p > 0.0) & (g_bal_a > 0.0))
+    term_b = np.divide(diff_b, g_phonon_2p * g_bal_b, out=np.full_like(diff_b, np.inf), where=(g_phonon_2p > 0.0) & (g_bal_b > 0.0))
+    r_diff = 0.5 * (term_a + term_b)
+    r_kapitza = np.where(np.isfinite(r_diff), np.maximum(r_diff, 0.0), np.inf)
+    if interface.is_virtual_self:
+        r_kapitza = np.zeros_like(temperatures, dtype=float)
+        g_phonon = g_phonon_2p
+    else:
+        g_phonon = np.where(
+            ~np.isfinite(r_kapitza),
+            0.0,
+            np.divide(1.0, r_kapitza, out=np.full_like(r_kapitza, np.inf), where=r_kapitza > 0.0),
+        )
+
+    # 7. Electronic channels: bulk metal G_ep in series at metal/non-metal contacts, and
+    # parallel EDMM electron-electron conductance G_ee at real metal/metal contacts.
+    g_ee = np.zeros_like(temperatures, dtype=float)
     if left.is_metal != right.is_metal:
         metal_side = left if left.is_metal else right
         g_ep = bulk_metal_g_ep(metal_side, temperatures)
         g_total = _series_conductance(g_phonon, g_ep)
+    elif left.is_metal and right.is_metal and not interface.is_virtual_self:
+        g_ep = np.full_like(temperatures, np.inf)
+        bond_contact = _normal_contact_factor(interface)
+        if bond_contact > 0.0:
+            z_e_a = bulk_metal_z_e(left, temperatures)
+            z_e_b = bulk_metal_z_e(right, temperatures)
+            g_ee = bond_contact * _series_conductance(z_e_a, z_e_b)
+        g_total = g_phonon + g_ee
     else:
         g_ep = np.full_like(temperatures, np.inf)
         g_total = g_phonon
 
-    r_total = np.divide(1.0, g_total, out=np.full_like(g_total, np.inf), where=g_total > 0.0)
+    r_total = np.where(
+        np.isinf(g_total),
+        0.0,
+        np.divide(1.0, g_total, out=np.full_like(g_total, np.inf), where=g_total > 0.0),
+    )
+
+    # Stiffness saturation diagnostics (k_int / k_bulk_harm).
+    inv_bulk_n = (0.0 if math.isinf(left.bulk_stiffness_normal_n_m3) else 0.5 / left.bulk_stiffness_normal_n_m3) + (
+        0.0 if math.isinf(right.bulk_stiffness_normal_n_m3) else 0.5 / right.bulk_stiffness_normal_n_m3
+    )
+    inv_bulk_s = (0.0 if math.isinf(left.bulk_stiffness_shear_n_m3) else 0.5 / left.bulk_stiffness_shear_n_m3) + (
+        0.0 if math.isinf(right.bulk_stiffness_shear_n_m3) else 0.5 / right.bulk_stiffness_shear_n_m3
+    )
+    k_normal_ratio = (
+        float(interface.k_normal_n_m3 * inv_bulk_n)
+        if (math.isfinite(interface.k_normal_n_m3) and inv_bulk_n > 0.0)
+        else None
+    )
+    k_shear_ratio = (
+        float(interface.k_shear_n_m3 * inv_bulk_s)
+        if (math.isfinite(interface.k_shear_n_m3) and inv_bulk_s > 0.0)
+        else None
+    )
     return {
         "label": interface.label or f"{left.name}/{right.name}",
         "temperatures_k": temperatures,
         "g_w_m2_k": g_total,
         "r_k_m2_k_w": r_total,
+        "r_kapitza_m2_k_w": r_kapitza,
         "g_elastic_w_m2_k": g_elastic,
         "g_inelastic_w_m2_k": g_inelastic,
+        "g_phonon_2p_w_m2_k": g_phonon_2p,
         "g_phonon_w_m2_k": g_phonon,
         "g_ceil_w_m2_k": g_ceil,
+        "g_bal_left_w_m2_k": g_bal_a,
+        "g_bal_right_w_m2_k": g_bal_b,
         "g_ep_w_m2_k": g_ep,
+        "g_ee_w_m2_k": g_ee,
         "tau_amm": tau_amm,
         "w_l": w_l,
         "w_t": w_t,
         "eta_eff_m": eta_eff,
         "k_excess_normal_n_m3": k_ex_n,
         "k_excess_shear_n_m3": k_ex_s,
+        "k_normal_ratio": k_normal_ratio,
+        "k_shear_ratio": k_shear_ratio,
+        "k_normal_saturated": bool(math.isinf(k_ex_n) and math.isfinite(interface.k_normal_n_m3) and inv_bulk_n > 0.0),
+        "k_shear_saturated": bool(math.isinf(k_ex_s) and math.isfinite(interface.k_shear_n_m3) and inv_bulk_s > 0.0),
         "omega_k_l_rad_s": omega_k_l,
         "omega_k_t_rad_s": omega_k_t,
         "inelastic_activation": activation,
+        "fmax_init_ev_angstrom": interface.fmax_init_ev_angstrom,
+        "fmax_final_ev_angstrom": interface.fmax_final_ev_angstrom,
+        "relax_steps": interface.relax_steps,
+        "k3_normal_n_m4": interface.k3_normal_n_m4,
+        "gamma_int": interface.gamma_int,
     }
 
 def stack_conductance(
@@ -626,18 +868,19 @@ def stack_conductance(
     temperatures = checked_temperatures(temperatures_k)
     active = params if params is not None else UniversalParams()
 
-    r_total = np.zeros_like(temperatures, dtype=float)
+    r_boundary = np.zeros_like(temperatures, dtype=float)
     interface_reports = []
     for interface in interfaces:
         report = single_interface_conductance(interface, temperatures, active)
-        r_total = r_total + report["r_k_m2_k_w"]
+        r_boundary = r_boundary + report["r_k_m2_k_w"]
         interface_reports.append(report)
 
+    r_films = np.zeros_like(temperatures, dtype=float)
     interlayer_reports = []
     for layer in interlayers:
         kappa = layer.bulk.evaluate_kappa(temperatures)
         r_film = layer.thickness_m / kappa
-        r_total = r_total + r_film
+        r_films = r_films + r_film
         interlayer_reports.append({
             "label": layer.label or layer.bulk.name,
             "thickness_m": layer.thickness_m,
@@ -645,12 +888,25 @@ def stack_conductance(
             "r_film_m2_k_w": r_film,
         })
 
-    g_total = np.divide(1.0, r_total, out=np.zeros_like(r_total), where=np.isfinite(r_total) & (r_total > 0.0))
+    r_total = r_boundary + r_films
+    g_total = np.where(
+        ~np.isfinite(r_total),
+        0.0,
+        np.divide(1.0, r_total, out=np.full_like(r_total, np.inf), where=r_total > 0.0),
+    )
+    g_boundary = np.where(
+        ~np.isfinite(r_boundary),
+        0.0,
+        np.divide(1.0, r_boundary, out=np.full_like(r_boundary, np.inf), where=r_boundary > 0.0),
+    )
     return {
         "temperatures_k": temperatures,
         "g_w_m2_k": g_total,
         "g_mw_m2_k": g_total / 1e6,
         "r_k_m2_k_w": r_total,
+        "g_boundary_w_m2_k": g_boundary,
+        "g_boundary_mw_m2_k": g_boundary / 1e6,
+        "r_boundary_m2_k_w": r_boundary,
         "interfaces": interface_reports,
         "interlayers": interlayer_reports,
     }

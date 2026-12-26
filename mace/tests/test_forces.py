@@ -8,13 +8,16 @@ import pytest
 from benchmarks.dmm import elastic_dmm
 from model.forces import (
     FeatureCache,
+    ForceResult,
     HarmonicSpringEngine,
     ReferenceBondSpringEngine,
     compute_amorphous_bulk,
     compute_crystalline_bulk,
     compute_interface_stiffness,
+    compute_interface_stiffness_with_anharmonicity,
     extract_stack_features,
     irbz_incident_flux_histogram,
+    relax_interface_window,
 )
 from model.params import UniversalParams
 from model.structure import AtomStructure, segment_structure
@@ -208,7 +211,7 @@ def test_cryogenic_2k_and_10k_conductance_accurate_on_coarse_phonon_mesh():
     assert bulk.acoustic_cutoff_rad_s > 0.0
 
     from model.transport import InterfaceData, single_interface_conductance
-    itf = InterfaceData(bulk, bulk, k_normal_n_m3=bulk.bulk_stiffness_normal_n_m3, k_shear_n_m3=bulk.bulk_stiffness_shear_n_m3)
+    itf = InterfaceData(bulk, bulk, k_normal_n_m3=bulk.bulk_stiffness_normal_n_m3, k_shear_n_m3=bulk.bulk_stiffness_shear_n_m3, is_virtual_self=True)
     res = single_interface_conductance(itf, [2.0, 4.0, 10.0], UniversalParams(c_eta=1.0, c_k=1.0, alpha_inel=0.25))
     g = res["g_w_m2_k"]
     assert g[0] > 0.0
@@ -283,8 +286,88 @@ def test_anisotropic_acoustic_prefactor_matches_exact_2k_and_300k_dmm():
     d_fine = compute_crystalline_bulk(prim_d, eng_d, np.array([0.0, 0.0, 1.0]), name="C", is_metal=False, mesh_numbers=(48, 48, 48), bin_width_thz=0.1)
     cu_fine = compute_crystalline_bulk(prim_cu, eng_cu, np.array([0.0, 0.0, 1.0]), name="Cu", is_metal=True, mesh_numbers=(48, 48, 48), bin_width_thz=0.1)
     p_dmm = UniversalParams(c_eta=10.0, c_k=1.0, alpha_inel=0.0)
-    g_def = single_interface_conductance(InterfaceData(bulk_cu, d_def, roughness_m=1e-7), [2.0, 10.0, 300.0], p_dmm)["g_phonon_w_m2_k"]
-    g_fine = single_interface_conductance(InterfaceData(cu_fine, d_fine, roughness_m=1e-7), [2.0, 10.0, 300.0], p_dmm)["g_phonon_w_m2_k"]
+    g_def = single_interface_conductance(InterfaceData(bulk_cu, d_def, roughness_m=1e-7), [2.0, 10.0, 300.0], p_dmm)["g_phonon_2p_w_m2_k"]
+    g_fine = single_interface_conductance(InterfaceData(cu_fine, d_fine, roughness_m=1e-7), [2.0, 10.0, 300.0], p_dmm)["g_phonon_2p_w_m2_k"]
     assert g_def[0] == pytest.approx(g_fine[0], rel=1e-2)
     assert g_def[1] == pytest.approx(g_fine[1], rel=3.5e-2)
     assert g_def[2] == pytest.approx(g_fine[2], rel=2e-2)
+
+def test_local_interface_relaxation_reduces_forces_and_keeps_outer_anchors_frozen():
+    # Regression for unrelaxed interface shear collapse: relaxing interfacial atoms with
+    # frozen outer bulk planes removes large residual forces without collapsing slab spacing.
+    a = 4.0
+    r_nn = a / math.sqrt(2.0)
+    basis = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]]) * a
+    positions, symbols = [], []
+    for iz in range(6):
+        sym = "Al" if iz < 3 else "Cu"
+        for b in basis:
+            positions.append(b + np.array([0.0, 0.0, iz * a]))
+            symbols.append(sym)
+    pos_arr = np.asarray(positions, dtype=float)
+    z_coords = pos_arr[:, 2]
+    # Perturb only the two atomic planes straddling the interface (z around 10-12 A).
+    rng = np.random.default_rng(7)
+    itf_mask = (z_coords >= 9.5) & (z_coords <= 12.5)
+    pos_pert = pos_arr.copy()
+    pos_pert[itf_mask] += rng.uniform(-0.22, 0.22, size=(int(np.sum(itf_mask)), 3))
+    window = AtomStructure(np.diag([a, a, 6.0 * a + 16.0]), pos_pert, tuple(symbols), pbc=(True, True, False))
+    left_idx = np.nonzero(np.array(symbols) == "Al")[0]
+    right_idx = np.nonzero(np.array(symbols) == "Cu")[0]
+    engine = HarmonicSpringEngine(
+        {("Al", "Al"): (2.0, r_nn, 3.2), ("Cu", "Cu"): (2.5, r_nn, 3.2), ("Al", "Cu"): (1.5, r_nn, 3.2)}
+    )
+
+    relaxed, fmax_init, fmax_final, n_steps = relax_interface_window(
+        window, engine, np.array([0.0, 0.0, 1.0]), left_idx, right_idx
+    )
+    assert fmax_init > 0.5
+    assert fmax_final < 0.04
+    assert n_steps > 0
+    # Outer anchor atoms must stay bit-for-bit identical (macroscopic slab separation preserved).
+    anchor_mask = (z_coords < 2.5) | (z_coords > z_coords.max() - 2.5)
+    np.testing.assert_array_equal(relaxed.positions_angstrom[anchor_mask], window.positions_angstrom[anchor_mask])
+    k_perp, k_par = compute_interface_stiffness(
+        relaxed, engine, np.array([0.0, 0.0, 1.0]), (a * 1e-10) ** 2, left_idx, right_idx
+    )
+    assert k_perp > 0.0 and k_par > 0.0
+
+def test_cubic_stiffness_k3_recovers_exact_analytic_morse_anharmonicity():
+    # Verify K_2 and K_3 = -(F(+d) + F(-d) - 2 F(0)) / (A * d^2) against exact Morse pair derivatives.
+    d_ev = 1.2
+    alpha_inv_a = 1.6
+    r0_a = 2.5
+    area_a2 = 10.0
+    area_m2 = area_a2 * (_ANGSTROM_TO_M**2)
+
+    class _MorsePairEngine:
+        name = "morse-pair"
+        def evaluate(self, structure: AtomStructure) -> ForceResult:
+            vec = structure.positions_angstrom[1] - structure.positions_angstrom[0]
+            r = float(np.linalg.norm(vec))
+            u_hat = vec / r
+            e_term = math.exp(-alpha_inv_a * (r - r0_a))
+            energy = d_ev * (1.0 - e_term) ** 2
+            du_dr = 2.0 * d_ev * alpha_inv_a * (1.0 - e_term) * e_term
+            f = np.zeros((2, 3), dtype=float)
+            f[1] = -du_dr * u_hat
+            f[0] = du_dr * u_hat
+            return ForceResult(energy_ev=energy, forces_ev_angstrom=f)
+
+    struct = AtomStructure(
+        np.diag([math.sqrt(area_a2), math.sqrt(area_a2), 20.0]),
+        np.array([[0.0, 0.0, 8.0], [0.0, 0.0, 8.0 + r0_a]]),
+        ("Al", "Si"),
+        pbc=(True, True, False),
+    )
+    k2, k_par, k3 = compute_interface_stiffness_with_anharmonicity(
+        struct, _MorsePairEngine(), np.array([0.0, 0.0, 1.0]), area_m2,
+        np.array([0]), np.array([1]), delta_angstrom=0.01,
+    )
+    # Exact Morse derivatives at r = r0: U'' = 2 D a^2, U''' = -6 D a^3.
+    expected_k2 = (2.0 * d_ev * (alpha_inv_a**2)) * (_EV_A_TO_N / (area_m2 * _ANGSTROM_TO_M))
+    expected_k3 = (-6.0 * d_ev * (alpha_inv_a**3)) * (_EV_A_TO_N / (area_m2 * (_ANGSTROM_TO_M**2)))
+    assert k2 == pytest.approx(expected_k2, rel=2e-3)
+    assert k3 == pytest.approx(expected_k3, rel=2e-3)
+    # Central radial bond at r=r0 has zero harmonic shear stiffness (only O(delta^2 / (2 r0^2)) geometric stretch).
+    assert k_par < 1e-4 * k2

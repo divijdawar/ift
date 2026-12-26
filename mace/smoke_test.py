@@ -149,14 +149,25 @@ def run_interface_stiffness_checks(
             "n_atoms": len(structure),
             "single_full_eval_s": round(single_call_s, 3),
             "g_300k_mw_m2_k": float(scored["g_mw_m2_k"][0]),
+            "g_boundary_300k_mw_m2_k": None if math.isinf(scored["g_boundary_mw_m2_k"][0]) else float(scored["g_boundary_mw_m2_k"][0]),
             "interfaces_300k": [
                 {
                     "label": itf["label"],
                     "omega_k_l_thz": None if math.isinf(itf["omega_k_l_rad_s"]) else round(itf["omega_k_l_rad_s"] / _THZ_TO_RAD_S, 2),
                     "omega_k_t_thz": None if math.isinf(itf["omega_k_t_rad_s"]) else round(itf["omega_k_t_rad_s"] / _THZ_TO_RAD_S, 2),
+                    "k_normal_ratio": itf["k_normal_ratio"],
+                    "k_shear_ratio": itf["k_shear_ratio"],
+                    "k_normal_saturated": itf["k_normal_saturated"],
+                    "k_shear_saturated": itf["k_shear_saturated"],
                     "eta_eff_angstrom": round(itf["eta_eff_m"] * 1e10, 3),
                     "g_el_mw": round(float(itf["g_elastic_w_m2_k"][0]) / 1e6, 2),
                     "g_inel_mw": round(float(itf["g_inelastic_w_m2_k"][0]) / 1e6, 2),
+                    "g_ee_mw": round(float(itf["g_ee_w_m2_k"][0]) / 1e6, 2),
+                    "fmax_init": itf["fmax_init_ev_angstrom"],
+                    "fmax_final": itf["fmax_final_ev_angstrom"],
+                    "relax_steps": itf["relax_steps"],
+                    "k3_normal_n_m4": itf["k3_normal_n_m4"],
+                    "gamma_int": itf["gamma_int"],
                 }
                 for itf in scored["interfaces"]
             ],
@@ -168,7 +179,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description="Step 0 de-risk smoke test for MACE + physics transport.")
     parser.add_argument("cifs", type=Path, nargs="*", help="Optional interface CIF/extxyz files to measure K and crop convergence")
     parser.add_argument("--engine", choices=("mace", "spring"), default="mace", help="Force engine backend")
-    parser.add_argument("--model", default="medium-mpa-0", help="MACE model name or local path")
+    parser.add_argument("--model", default="medium-omat-0", help="MACE model name or local path")
     parser.add_argument("--no-dispersion", action="store_true", help="Disable D3(BJ) dispersion")
     parser.add_argument("--device", default=None, help="Torch device (cuda, mps, cpu)")
     parser.add_argument("--mesh", type=int, nargs=3, default=[12, 12, 12], metavar=("NX", "NY", "NZ"))

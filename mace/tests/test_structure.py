@@ -280,3 +280,80 @@ def test_repeating_si_ge_si_cell_preserves_both_interfaces():
     assert len(stack.interfaces) == 2
     assert [itf.label for itf in stack.interfaces] == ["Si/Ge", "Ge/Si"]
     assert stack.interlayer_indices == (1,)
+
+def test_diamond_111_bilayer_not_double_counted_in_roughness_or_spacing():
+    # Regression: atomically flat diamond Si(111) (0.78 A bilayer sub-spacing) must report
+    # zero geometric roughness and single-plane lateral spacing (not sqrt(2)-shrunk double plane).
+    a_al = 4.05
+    dims_al, pos_al, syms_al = _build_fcc111_slab("Al", a_al, 4, 4, z_offset=2.0)
+    # Build atomically sharp diamond Si(111) bilayers (3x3 lateral grid matching 4x4 Al cell)
+    # with intra-bilayer spacing 0.784 A and inter-bilayer spacing 2.352 A.
+    lx, ly = dims_al[0], dims_al[1]
+    z0 = float(pos_al[:, 2].max()) + 2.3
+    pos_si: list[list[float]] = []
+    for k in range(4):
+        z_a = z0 + k * 3.136
+        z_b = z_a + 0.784
+        for ix in range(3):
+            for iy in range(3):
+                for bx, by in ((0.0, 0.0), (0.5, 0.5)):
+                    x = ((ix + bx) / 3.0) * lx
+                    y = ((iy + by) / 3.0) * ly
+                    pos_si.append([x, y, z_a])
+                    pos_si.append([x, y, z_b])
+    all_pos = np.vstack([pos_al, np.asarray(pos_si, dtype=float)])
+    all_syms = tuple(syms_al + ["Si"] * len(pos_si))
+    struct = AtomStructure(np.diag([lx, ly, float(all_pos[:, 2].max()) + 16.0]), all_pos, all_syms)
+    stack = segment_structure(struct)
+    assert len(stack.interfaces) == 1
+    itf = stack.interfaces[0]
+    assert itf.roughness_m == pytest.approx(0.0, abs=1e-12)
+    # Single-plane Si(111) has 18 atoms vs Al(111) 32 atoms -> |d_Si - d_Al| ~ 0.9 A -> eta_mismatch > 0.35 A.
+    assert itf.mismatch_length_m * 1e10 > 0.35
+
+def test_2d_height_field_measures_large_step_roughness_without_artificial_cap():
+    # Regression for Issue D: genuinely stepped interface (3.0 A terrace step) must NOT be capped at 0.318 A.
+    a = 3.0
+    nx, ny = 8, 8
+    positions, symbols = [], []
+    for ix in range(nx):
+        # Left half ends at iz=3 (z=9 A); right half ends at iz=4 (z=12 A) -> 3.0 A terrace step!
+        z_top_al = 4 if ix < nx // 2 else 5
+        for iy in range(ny):
+            for iz in range(10):
+                positions.append([ix * a, iy * a, 2.0 + iz * a])
+                symbols.append("Al" if iz < z_top_al else "Si")
+    struct = AtomStructure(np.diag([nx * a, ny * a, 46.0]), np.asarray(positions, dtype=float), tuple(symbols))
+    stack = segment_structure(struct)
+    assert len(stack.interfaces) == 1
+    eta_geom_a = stack.interfaces[0].roughness_m * 1e10
+    # True RMS of a 3.0 A half-area step on each side is ~1.5 A -> combined ~2.1 A (well above old 0.318 A cap).
+    assert eta_geom_a > 1.2
+
+def test_alternating_tic_111_planes_do_not_absorb_adjacent_diamond_carbon():
+    # Regression for Issue D: alternating Ti,C,Ti,C planes followed by pure C,C,C,C diamond planes
+    # must segment into 2 layers ["TiC", "C"], never swallowing diamond into TiC.
+    a = 3.0
+    positions, symbols = [], []
+    plane_species = ["Ti", "C", "Ti", "C", "Ti", "C", "C", "C", "C", "C"]
+    for iz, sym in enumerate(plane_species):
+        for ix in range(2):
+            for iy in range(2):
+                positions.append([ix * a, iy * a, 2.0 + iz * 2.1])
+                symbols.append(sym)
+    struct = AtomStructure(np.diag([2 * a, 2 * a, 40.0]), np.asarray(positions, dtype=float), tuple(symbols))
+    stack = segment_structure(struct)
+    assert [layer.name for layer in stack.layers] == ["TiC", "C"]
+    assert len(stack.interfaces) == 1
+    assert stack.interfaces[0].label == "TiC/C"
+
+def test_single_amorphous_region_not_labeled_perfect_crystal():
+    # Regression for Issue D: disordered single-phase slab must report is_perfect_crystal=False.
+    rng = np.random.default_rng(11)
+    pmma_syms = ("C",) * 15 + ("H",) * 24 + ("O",) * 6
+    pos = rng.uniform(0.0, 9.0, size=(len(pmma_syms), 3))
+    struct = AtomStructure(np.diag([9.0, 9.0, 9.0]), pos, pmma_syms)
+    stack = segment_structure(struct)
+    assert len(stack.layers) == 1
+    assert stack.layers[0].is_crystalline is False
+    assert stack.is_perfect_crystal is False

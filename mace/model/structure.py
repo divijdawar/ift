@@ -384,11 +384,11 @@ def _cluster_z_slices(z: NDArray[np.float64], symbols: tuple[str, ...]) -> list[
     return result
 
 def _group_atomic_planes(slices: list[tuple[NDArray[np.intp], dict[str, float], float, float]]) -> list[tuple[NDArray[np.intp], dict[str, float], float, float]]:
-    """Group alternating stoichiometric crystal planes (e.g. Ga/N or Si/O) before merging."""
+    """Group strictly alternating stoichiometric crystal planes (e.g. Ga/N or Ti/C) before merging."""
     merged: list[tuple[NDArray[np.intp], dict[str, float], float, float]] = []
     i = 0
     while i < len(slices):
-        # Detect ABAB alternating bilayers of two single-species planes within 2.5 A (e.g. wurtzite GaN(0001)).
+        # Detect ABAB alternating bilayers of two single-species planes within 2.6 A (e.g. wurtzite GaN(0001)).
         if (
             i + 3 < len(slices)
             and len(slices[i][1]) == 1
@@ -402,11 +402,19 @@ def _group_atomic_planes(slices: list[tuple[NDArray[np.intp], dict[str, float], 
             elem_a, elem_b = slices[i][1], slices[i + 1][1]
             j = i
             atoms = []
-            while j < len(slices) and (slices[j][1] == elem_a or slices[j][1] == elem_b):
+            while j < len(slices):
+                expected = elem_a if ((j - i) % 2 == 0) else elem_b
+                if slices[j][1] != expected:
+                    break
                 if j > i and (slices[j][2] - slices[j - 1][3]) > 3.2:
                     break
                 atoms.append(slices[j][0])
                 j += 1
+            # If an odd-length alternating run ends on a species that continues as a pure crystal
+            # (e.g. Ti,C,Ti,C,Ti followed by Ti,Ti,Ti), peel back the trailing plane to the pure lead.
+            if (j - i) >= 5 and (j - i) % 2 == 1 and j < len(slices) and slices[j][1] == slices[j - 1][1]:
+                j -= 1
+                atoms.pop()
             arr = np.concatenate(atoms)
             comp = _combine_compositions(slices[i:j])
             merged.append((arr, comp, slices[i][2], slices[j - 1][3]))
@@ -786,6 +794,54 @@ def extract_bulk_primitive_cell(
             return True, sub_struct, core_struct
     return False, None, core_struct
 
+def _exposed_surface_atoms(
+    structure: AtomStructure,
+    indices: NDArray[np.intp],
+    z_coords: NDArray[np.float64],
+    axis: int,
+    normal: NDArray[np.float64],
+    *,
+    side: str,
+    max_depth_angstrom: float = 8.0,
+    shadow_radius_angstrom: float = 2.6,
+    shadow_dz_angstrom: float = 0.45,
+) -> NDArray[np.intp]:
+    """Identify the 2D exposed surface atoms facing an interface via lateral height shadowing.
+
+    An atom is exposed if no other atom on the same side lies laterally within shadow_radius
+    and closer to the interface by more than shadow_dz. This excludes buried sub-planes (such
+    as diamond (111) 0.78 A or wurtzite (0001) 0.64 A bilayers) while capturing arbitrary
+    multi-angstrom steps and corrugations with no artificial roughness cap.
+    """
+    if indices.size <= 1:
+        return indices
+    elev = z_coords[indices] if side == "left" else -z_coords[indices]
+    cand_mask = elev >= float(elev.max()) - max_depth_angstrom
+    cand_idx = indices[cand_mask]
+    cand_h = elev[cand_mask]
+    if cand_idx.size <= 1:
+        return cand_idx
+
+    other = [ax for ax in (0, 1, 2) if ax != axis]
+    ab = structure.lattice_angstrom[other]
+    ab_proj = ab - np.outer(ab @ normal, normal)
+    frac_2d = (structure.scaled_positions()[cand_idx] % 1.0)[:, other]
+
+    r2_cut = shadow_radius_angstrom**2
+    n_cand = cand_idx.size
+    shadowed = np.zeros(n_cand, dtype=bool)
+    chunk = 256
+    for start in range(0, n_cand, chunk):
+        end = min(start + chunk, n_cand)
+        du = frac_2d[start:end, None, :] - frac_2d[None, :, :]
+        du -= np.rint(du)
+        d_xy = np.einsum("ijk,kl->ijl", du, ab_proj)
+        r2_xy = np.sum(d_xy**2, axis=2)
+        higher = cand_h[None, :] > (cand_h[start:end, None] + shadow_dz_angstrom)
+        shadowed[start:end] = np.any(higher & (r2_xy < r2_cut), axis=1)
+    exposed = cand_idx[~shadowed]
+    return exposed if exposed.size > 0 else cand_idx[np.argmax(cand_h) : np.argmax(cand_h) + 1]
+
 def _interface_roughness_and_mismatch(
     structure: AtomStructure,
     left_indices: NDArray[np.intp],
@@ -795,14 +851,14 @@ def _interface_roughness_and_mismatch(
     area_m2: float,
     left_comp: dict[str, float],
     right_comp: dict[str, float],
+    axis: int = 2,
+    normal: NDArray[np.float64] | None = None,
 ) -> tuple[float, float]:
-    """Compute geometric RMS roughness eta_geom (m) and lattice/mass mismatch eta_mismatch (m)."""
+    """Compute 2D exposed-surface RMS roughness eta_geom (m) and lattice/mass mismatch eta_mismatch (m)."""
     area_a2 = area_m2 / (_ANGSTROM_TO_M**2)
-    plane_z_left = z_coords[left_indices]
-    plane_z_right = z_coords[right_indices]
-    # Take the boundary atomic plane within 1.5 A of the closest atom on each side.
-    near_left = left_indices[np.abs(plane_z_left - plane_z_left.max()) <= 1.2]
-    near_right = right_indices[np.abs(plane_z_right - plane_z_right.min()) <= 1.2]
+    n_hat = normal if normal is not None else structure.axis_normal_and_area(axis)[0]
+    near_left = _exposed_surface_atoms(structure, left_indices, z_coords, axis, n_hat, side="left")
+    near_right = _exposed_surface_atoms(structure, right_indices, z_coords, axis, n_hat, side="right")
     rms_left = float(np.std(z_coords[near_left])) if near_left.size > 1 else 0.0
     rms_right = float(np.std(z_coords[near_right])) if near_right.size > 1 else 0.0
     eta_geom = math.hypot(rms_left, rms_right) * _ANGSTROM_TO_M
@@ -925,7 +981,7 @@ def segment_structure(
             bridge_indices=np.empty(0, dtype=np.intp),
             roughness_m=0.0,
             mismatch_length_m=0.0,
-            label=f"{layer.name}/{layer.name} (ballistic)",
+            label=f"{layer.name}/{layer.name} ({'ballistic' if is_cryst else 'bulk'})",
             is_virtual_self=True,
         )
         return SegmentedStack(
@@ -935,7 +991,7 @@ def segment_structure(
             height_angstrom=height,
             cross_section_area_m2=area_m2,
             has_vacuum=has_vacuum,
-            is_perfect_crystal=True,
+            is_perfect_crystal=is_cryst,
             z_coords_angstrom=z_coords,
             layers=(layer,),
             interfaces=(virtual,),
@@ -1012,32 +1068,67 @@ def segment_structure(
             bridge_layers.append(layers[j])
             j += 1
         right_layer = layers[j]
+        left_ids = left_layer.atom_indices
+        right_ids = right_layer.atom_indices
         if bridge_layers:
-            bridge_indices = np.concatenate([bl.atom_indices for bl in bridge_layers])
-            z_int = 0.5 * (bridge_layers[0].z_min_angstrom + bridge_layers[-1].z_max_angstrom)
-            bridge_names = "/".join(dict.fromkeys(bl.name for bl in bridge_layers))
-            label = f"{left_layer.name}/{bridge_names}/{right_layer.name}"
+            # A thin mixed slice whose elements are purely a subset of left and right leads (e.g. a
+            # stepped or rough Al/Si plane) is geometric interface roughness, NOT a foreign adhesion bridge.
+            left_els = set(left_layer.composition)
+            right_els = set(right_layer.composition)
+            foreign_bridges: list[LayerSpec] = []
+            extra_left: list[int] = []
+            extra_right: list[int] = []
+            for bl in bridge_layers:
+                if _is_intermixed_region(bl.composition, left_layer.composition, right_layer.composition):
+                    for atom_i in bl.atom_indices:
+                        sym = structure.symbols[int(atom_i)]
+                        in_l, in_r = sym in left_els, sym in right_els
+                        if in_l and not in_r:
+                            extra_left.append(int(atom_i))
+                        elif in_r and not in_l:
+                            extra_right.append(int(atom_i))
+                        elif z_coords[int(atom_i)] <= 0.5 * (bl.z_min_angstrom + bl.z_max_angstrom):
+                            extra_left.append(int(atom_i))
+                        else:
+                            extra_right.append(int(atom_i))
+                else:
+                    foreign_bridges.append(bl)
+            if extra_left:
+                left_ids = np.concatenate([left_ids, np.asarray(extra_left, dtype=np.intp)])
+            if extra_right:
+                right_ids = np.concatenate([right_ids, np.asarray(extra_right, dtype=np.intp)])
+            if foreign_bridges:
+                bridge_indices = np.concatenate([bl.atom_indices for bl in foreign_bridges])
+                z_int = 0.5 * (foreign_bridges[0].z_min_angstrom + foreign_bridges[-1].z_max_angstrom)
+                bridge_names = "/".join(dict.fromkeys(bl.name for bl in foreign_bridges))
+                label = f"{left_layer.name}/{bridge_names}/{right_layer.name}"
+            else:
+                bridge_indices = np.empty(0, dtype=np.intp)
+                z_int = 0.5 * (bridge_layers[0].z_min_angstrom + bridge_layers[-1].z_max_angstrom)
+                label = f"{left_layer.name}/{right_layer.name}"
         else:
             bridge_indices = np.empty(0, dtype=np.intp)
             z_int = midpoints[idx]
             label = f"{left_layer.name}/{right_layer.name}"
         eta_g, eta_m = _interface_roughness_and_mismatch(
             structure,
-            left_layer.atom_indices,
-            right_layer.atom_indices,
+            left_ids,
+            right_ids,
             z_coords,
             z_int,
             area_m2,
             left_layer.composition,
             right_layer.composition,
+            axis=axis,
+            normal=normal,
         )
         interfaces.append(
             InterfaceSpec(
                 left_layer_index=left_layer.index,
                 right_layer_index=right_layer.index,
                 z_interface_angstrom=z_int,
-                left_indices=left_layer.atom_indices,
-                right_indices=right_layer.atom_indices,
+                left_indices=left_ids,
+                right_indices=right_ids,
                 bridge_indices=bridge_indices,
                 roughness_m=eta_g,
                 mismatch_length_m=eta_m,

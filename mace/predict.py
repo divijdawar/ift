@@ -74,7 +74,7 @@ def _resolve_engine(context: Mapping[str, Any]) -> ForceEngine:
     engine = context.get("engine")
     if engine is not None:
         return engine
-    model_path = str(context.get("model") or os.environ.get("IFT_MACE_MODEL", "medium-mpa-0"))
+    model_path = str(context.get("model") or os.environ.get("IFT_MACE_MODEL", "medium-omat-0"))
     dispersion = bool(context.get("dispersion", os.environ.get("IFT_MACE_DISPERSION", "1") != "0"))
     d3_damping = str(context.get("d3_damping", "bj"))
     device = context.get("device")
@@ -144,6 +144,7 @@ def _fallback_predict(
             roughness_m=itf.roughness_m,
             mismatch_length_m=itf.mismatch_length_m,
             label=itf.label,
+            is_virtual_self=itf.is_virtual_self,
         )
         for itf in stack.interfaces
     ]
@@ -181,17 +182,29 @@ def _serialize_diagnostics(result: dict[str, Any], stack: SegmentedStack, params
         "interfaces": [
             {
                 "label": itf["label"],
-                "g_w_m2_k": itf["g_w_m2_k"].tolist(),
+                "g_w_m2_k": [None if math.isinf(v) else float(v) for v in itf["g_w_m2_k"]],
                 "g_elastic_w_m2_k": itf["g_elastic_w_m2_k"].tolist(),
                 "g_inelastic_w_m2_k": itf["g_inelastic_w_m2_k"].tolist(),
-                "g_phonon_w_m2_k": itf["g_phonon_w_m2_k"].tolist(),
+                "g_phonon_2p_w_m2_k": itf["g_phonon_2p_w_m2_k"].tolist(),
+                "g_phonon_w_m2_k": [None if math.isinf(v) else float(v) for v in itf["g_phonon_w_m2_k"]],
+                "r_kapitza_m2_k_w": [None if math.isinf(v) else float(v) for v in itf["r_kapitza_m2_k_w"]],
                 "g_ep_w_m2_k": [None if math.isinf(v) else float(v) for v in itf["g_ep_w_m2_k"]],
+                "g_ee_w_m2_k": itf["g_ee_w_m2_k"].tolist(),
                 "tau_amm": itf["tau_amm"],
                 "w_l": itf["w_l"],
                 "w_t": itf["w_t"],
                 "eta_eff_angstrom": itf["eta_eff_m"] * 1e10,
+                "k_normal_ratio": itf["k_normal_ratio"],
+                "k_shear_ratio": itf["k_shear_ratio"],
+                "k_normal_saturated": itf["k_normal_saturated"],
+                "k_shear_saturated": itf["k_shear_saturated"],
                 "omega_k_l_thz": None if math.isinf(itf["omega_k_l_rad_s"]) else itf["omega_k_l_rad_s"] / (2 * np.pi * 1e12),
                 "omega_k_t_thz": None if math.isinf(itf["omega_k_t_rad_s"]) else itf["omega_k_t_rad_s"] / (2 * np.pi * 1e12),
+                "fmax_init_ev_angstrom": itf["fmax_init_ev_angstrom"],
+                "fmax_final_ev_angstrom": itf["fmax_final_ev_angstrom"],
+                "relax_steps": itf["relax_steps"],
+                "k3_normal_n_m4": itf["k3_normal_n_m4"],
+                "gamma_int": itf["gamma_int"],
             }
             for itf in result["interfaces"]
         ],
@@ -219,6 +232,9 @@ def _format_result(
         "g_w_m2_k": result["g_w_m2_k"],
         "g_mw_m2_k": result["g_mw_m2_k"],
         "r_k_m2_k_w": result["r_k_m2_k_w"],
+        "g_boundary_w_m2_k": result["g_boundary_w_m2_k"],
+        "g_boundary_mw_m2_k": result["g_boundary_mw_m2_k"],
+        "r_boundary_m2_k_w": result["r_boundary_m2_k_w"],
         "used_fallback": used_fallback,
         "fallback_reason": fallback_reason,
         "diagnostics": _serialize_diagnostics(result, stack, params),
@@ -263,6 +279,7 @@ def predict_detailed(
             bin_width_thz=float(ctx.get("bin_width_thz", 0.1)),
             crop_half_width_angstrom=ctx.get("crop_half_width_angstrom", 24.0),
             delta_angstrom=float(ctx.get("delta_angstrom", 0.02)),
+            relax_interface=bool(ctx.get("relax_interface", True)),
             cache=cache,
         )
         result = stack_conductance(interfaces, interlayers, temps, params)
@@ -295,6 +312,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--mesh", type=int, nargs=3, default=None, metavar=("NX", "NY", "NZ"))
     parser.add_argument("--bin-width", type=float, default=0.1, metavar="THZ")
     parser.add_argument("--crop-half-width", type=float, default=24.0, metavar="ANGSTROM")
+    parser.add_argument("--no-relax", action="store_true", help="Disable conditional local interface relaxation")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Directory for cached bulk/interface features")
     parser.add_argument("--allow-fallback", action="store_true", help="Allow Debye fallback if force evaluation fails")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print full output as JSON")
@@ -306,6 +324,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "dispersion": not args.no_dispersion,
         "bin_width_thz": args.bin_width,
         "crop_half_width_angstrom": args.crop_half_width,
+        "relax_interface": not args.no_relax,
         "allow_fallback": args.allow_fallback,
     }
     if args.mesh is not None:
@@ -332,9 +351,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         payload = {
             **output,
             "temperatures_k": output["temperatures_k"].tolist(),
-            "g_w_m2_k": output["g_w_m2_k"].tolist(),
-            "g_mw_m2_k": output["g_mw_m2_k"].tolist(),
+            "g_w_m2_k": [None if math.isinf(v) else float(v) for v in output["g_w_m2_k"]],
+            "g_mw_m2_k": [None if math.isinf(v) else float(v) for v in output["g_mw_m2_k"]],
             "r_k_m2_k_w": [None if math.isinf(v) else float(v) for v in output["r_k_m2_k_w"]],
+            "g_boundary_w_m2_k": [None if math.isinf(v) else float(v) for v in output["g_boundary_w_m2_k"]],
+            "g_boundary_mw_m2_k": [None if math.isinf(v) else float(v) for v in output["g_boundary_mw_m2_k"]],
+            "r_boundary_m2_k_w": [None if math.isinf(v) else float(v) for v in output["r_boundary_m2_k_w"]],
         }
         print(json.dumps(payload, indent=2, allow_nan=False))
     else:
