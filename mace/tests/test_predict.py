@@ -2,13 +2,15 @@
 
 import json
 import math
+import sys
+import types
 
 import numpy as np
 import pytest
 
 import predict as predict_mod
 import smoke_test as smoke_mod
-from model.forces import HarmonicSpringEngine
+from model.forces import HarmonicSpringEngine, MaceForceEngine
 from model.structure import AtomStructure, write_extxyz
 
 def _fcc_crystal(symbol: str, a: float, nz: int) -> AtomStructure:
@@ -69,7 +71,7 @@ def test_predict_returns_plain_list_in_mw_m2_k_and_uses_context_bulk_cifs(tmp_pa
     assert all(layer["is_crystalline"] is True for layer in bi_det["diagnostics"]["layers"])
     assert np.all(np.diff(bi_det["g_mw_m2_k"]) > 0.0)
 
-def test_predict_surfaces_engine_failures_by_default_and_warns_on_opt_in_fallback(tmp_path, capsys):
+def test_predict_surfaces_engine_failures_by_default_and_warns_on_opt_in_fallback(tmp_path, capsys, monkeypatch):
     # Regression for Bug 2: MACE/engine errors must NOT be silently swallowed by default.
     bilayer_path = write_extxyz(_fcc_bilayer("Al", "Si", 4.0, 3), tmp_path / "al_si.extxyz")
 
@@ -91,15 +93,48 @@ def test_predict_surfaces_engine_failures_by_default_and_warns_on_opt_in_fallbac
     assert "mace-torch" in out["fallback_reason"]
     assert np.all(np.isfinite(out["g_w_m2_k"]) & (out["g_w_m2_k"] > 0.0))
 
-    # CLI fails loudly by default when MACE is unavailable, and succeeds only with --allow-fallback.
+    # CLI fails loudly by default when the force engine fails, and succeeds only with --allow-fallback.
+    # Mock _resolve_engine so the test stays deterministic even when mace-torch is installed.
+    monkeypatch.setattr(predict_mod, "_resolve_engine", lambda _ctx: _FailingEngine())
     with pytest.raises(SystemExit) as exc:
         predict_mod.main([str(bilayer_path), "--temperatures", "300", "--json"])
     assert exc.value.code == 1
-    with pytest.warns(RuntimeWarning):
+    captured_fail = capsys.readouterr()
+    assert "mace-torch" in captured_fail.err
+
+    with pytest.warns(RuntimeWarning, match="mace-torch"):
         predict_mod.main([str(bilayer_path), "--temperatures", "300", "--allow-fallback", "--json"])
     payload = json.loads(capsys.readouterr().out)
+    assert payload["used_fallback"] is True
     assert payload["temperatures_k"] == [300.0]
     assert payload["g_mw_m2_k"][0] > 0.0
+
+def test_mace_engine_redirects_startup_banners_from_stdout_to_stderr(capsys, monkeypatch):
+    # Regression: mace_mp() prints cuequivariance/model banners to stdout, which must not break --json CLI output.
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+    fake_mace = types.ModuleType("mace")
+    fake_calc_mod = types.ModuleType("mace.calculators")
+
+    def _noisy_mace_mp(**kwargs):
+        print("cuequivariance or cuequivariance_torch is not available.")
+        print(f"Using medium MPA-0 model: {kwargs['model']}")
+        return object()
+
+    fake_calc_mod.mace_mp = _noisy_mace_mp
+    fake_mace.calculators = fake_calc_mod
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "mace", fake_mace)
+    monkeypatch.setitem(sys.modules, "mace.calculators", fake_calc_mod)
+
+    engine = MaceForceEngine(model="medium-mpa-0", dispersion=True)
+    calc = engine._ensure_calculator()
+    assert calc is not None
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cuequivariance" in captured.err
+    assert "medium-mpa-0" in captured.err
 
 def test_smoke_test_cli_runs_offline_with_spring_engine(tmp_path, capsys):
     bilayer_path = write_extxyz(_fcc_bilayer("Al", "Cu", 4.0, 3), tmp_path / "al_cu.extxyz")

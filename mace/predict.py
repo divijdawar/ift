@@ -68,18 +68,30 @@ def _resolve_params(context: Mapping[str, Any]) -> UniversalParams:
         return UniversalParams.from_dict(dict(raw))
     raise ValueError("context['params'] must be a UniversalParams, mapping, or JSON path.")
 
+_ENGINE_CACHE: dict[tuple[str, bool, str, str | None, str], MaceForceEngine] = {}
+
 def _resolve_engine(context: Mapping[str, Any]) -> ForceEngine:
     engine = context.get("engine")
     if engine is not None:
         return engine
-    model_path = context.get("model") or os.environ.get("IFT_MACE_MODEL", "medium-mpa-0")
-    return MaceForceEngine(
-        model=str(model_path),
-        dispersion=bool(context.get("dispersion", True)),
-        d3_damping=str(context.get("d3_damping", "bj")),
-        device=context.get("device"),
-        default_dtype=str(context.get("default_dtype", "float64")),
+    model_path = str(context.get("model") or os.environ.get("IFT_MACE_MODEL", "medium-mpa-0"))
+    dispersion = bool(context.get("dispersion", os.environ.get("IFT_MACE_DISPERSION", "1") != "0"))
+    d3_damping = str(context.get("d3_damping", "bj"))
+    device = context.get("device")
+    default_dtype = str(context.get("default_dtype", "float64"))
+    key = (model_path, dispersion, d3_damping, None if device is None else str(device), default_dtype)
+    cached = _ENGINE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    created = MaceForceEngine(
+        model=model_path,
+        dispersion=dispersion,
+        d3_damping=d3_damping,
+        device=device,
+        default_dtype=default_dtype,
     )
+    _ENGINE_CACHE[key] = created
+    return created
 
 def _fallback_bulk_for_layer(layer: LayerSpec, stack: SegmentedStack) -> BulkThermalData:
     if layer.name in _FALLBACK_ELASTICS:

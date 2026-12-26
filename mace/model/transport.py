@@ -139,6 +139,8 @@ def align_spectral_fluxes(
 @lru_cache(maxsize=256)
 def compute_amm_efficiency(solid_a: IsotropicSolid, solid_b: IsotropicSolid) -> float:
     """Return symmetric dimensionless AMM transmission efficiency tau_AMM in [0, 1]."""
+    if solid_a == solid_b:
+        return 1.0
     avg_ab = np.array([_angle_average(solid_a, solid_b, mode, _AMM_NODES, _AMM_WEIGHTS) for mode in MODES])
     speeds_a = np.array([_wave_speed(solid_a, mode) for mode in MODES])
     speeds_b = np.array([_wave_speed(solid_b, mode) for mode in MODES])
@@ -497,9 +499,9 @@ def _acoustic_low_omega_integrals(
     m_el = (spec * m_smooth + (1.0 - spec) * m_dmm) * bond
 
     g_el_low = half * ((c_mode * m_el) @ _ACOUSTIC_WEIGHTS)
-    g_a_low = half * ((c_mode * phi_a * bond) @ _ACOUSTIC_WEIGHTS)
-    g_b_low = half * ((c_mode * phi_b * bond) @ _ACOUSTIC_WEIGHTS)
-    return g_el_low, g_a_low, g_b_low
+    g_a_gap_low = half * ((c_mode * (phi_a * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
+    g_b_gap_low = half * ((c_mode * (phi_b * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
+    return g_el_low, g_a_gap_low, g_b_gap_low
 
 def single_interface_conductance(
     interface: InterfaceData,
@@ -546,7 +548,7 @@ def single_interface_conductance(
     # 4. Split Landauer integral: exact Gauss-Legendre on [0, omega_split] + discrete full-BZ above omega_split.
     omega_soft_max = min(left.omega_max_rad_s, right.omega_max_rad_s)
     omega_split = min(max(left.acoustic_cutoff_rad_s, right.acoustic_cutoff_rad_s), omega_soft_max)
-    g_el_low, g_a_low, g_b_low = _acoustic_low_omega_integrals(
+    g_el_low, g_a_gap_low, g_b_gap_low = _acoustic_low_omega_integrals(
         left,
         right,
         temperatures,
@@ -565,16 +567,20 @@ def single_interface_conductance(
     g_elastic = g_el_low + c_mode @ (m_elastic * d_omega_above)
 
     # 5. 3-phonon-capped (2 * omega_max_soft), bond-coupled, Debye-scaled inelastic channel.
+    # Subtract elastic flux from each side's ceiling integrand before BLAS summation to prevent
+    # float64 cancellation / ULP drift when g_ceil == g_elastic (e.g. identical crystals).
     omega_cap = 2.0 * omega_soft_max
     d_omega_ceil = _interval_overlap_widths(edges, omega_split, omega_cap)
-    g_side_a = g_a_low + c_mode @ (phi_a * bonding * d_omega_ceil)
-    g_side_b = g_b_low + c_mode @ (phi_b * bonding * d_omega_ceil)
-    g_ceil = np.minimum(g_side_a, g_side_b)
+    el_integrand = m_elastic * d_omega_above
+    g_a_gap = g_a_gap_low + c_mode @ (phi_a * bonding * d_omega_ceil - el_integrand)
+    g_b_gap = g_b_gap_low + c_mode @ (phi_b * bonding * d_omega_ceil - el_integrand)
+    g_min_gap = np.minimum(g_a_gap, g_b_gap)
+    g_ceil = g_elastic + g_min_gap
 
     theta_min = min(left.debye_temperature_k, right.debye_temperature_k)
     f_c = debye_heat_capacity_fraction(theta_min, temperatures)
     activation = -np.expm1(-active.alpha_inel * (temperatures / theta_min) * f_c)
-    g_inelastic = activation * np.maximum(g_ceil - g_elastic, 0.0)
+    g_inelastic = activation * np.maximum(g_min_gap, 0.0)
     g_phonon = g_elastic + g_inelastic
 
     # 6. Bulk metal electron-phonon series resistance for metal/non-metal contacts only.

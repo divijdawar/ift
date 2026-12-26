@@ -1,10 +1,12 @@
 """Pluggable force engines, Phonopy ir-BZ phonons, amorphous elasticity, and interface stiffness."""
 
+import contextlib
 from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -73,36 +75,51 @@ class MaceForceEngine:
     def _ensure_calculator(self) -> Any:
         if self._calc is not None:
             return self._calc
-        try:
-            import torch
-            from mace.calculators import mace_mp
-        except ModuleNotFoundError as error:
-            raise ImportError("Install mace-torch, ase, and torch-dftd to run MaceForceEngine.") from error
-        device = self._device
-        if device is None:
-            if torch.cuda.is_available():
-                device = "cuda"
-            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                device = "mps"
-            else:
-                device = "cpu"
-        kwargs: dict[str, Any] = {
-            "model": self._model,
-            "dispersion": self._dispersion,
-            "default_dtype": self._default_dtype,
-            "device": device,
-        }
-        if self._dispersion:
-            kwargs["d3_damping"] = self._d3_damping
-        self._calc = mace_mp(**kwargs)
+        # Redirect MACE / cuequivariance / torch_dftd startup banners away from stdout so --json CLIs stay clean.
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                import torch
+                from mace.calculators import mace_mp
+            except ModuleNotFoundError as error:
+                raise ImportError("Install mace-torch, ase, and torch-dftd to run MaceForceEngine.") from error
+            device = self._device
+            if device is None:
+                if torch.cuda.is_available():
+                    device = "cuda"
+                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    device = "mps"
+                else:
+                    device = "cpu"
+            kwargs: dict[str, Any] = {
+                "model": self._model,
+                "dispersion": self._dispersion,
+                "default_dtype": self._default_dtype,
+                "device": device,
+            }
+            if self._dispersion:
+                kwargs["dispersion_damping"] = self._d3_damping
+                kwargs["dispersion_cutoff"] = 15.0
+                kwargs["dispersion_coord_cutoff"] = 12.0
+            if device == "cuda":
+                try:
+                    import cuequivariance_ops_torch  # noqa: F401
+                except ImportError:
+                    pass
+                else:
+                    kwargs["enable_cueq"] = True
+            self._calc = mace_mp(**kwargs)
+            self._device_resolved = device
         return self._calc
 
     def evaluate(self, structure: AtomStructure) -> ForceResult:
         calc = self._ensure_calculator()
         atoms = structure.to_ase_atoms()
         atoms.calc = calc
-        energy = float(atoms.get_potential_energy())
         forces = np.asarray(atoms.get_forces(), dtype=float)
+        energy = float(atoms.get_potential_energy())
+        if len(structure) >= 1000 and getattr(self, "_device_resolved", None) == "cuda":
+            import torch
+            torch.cuda.empty_cache()
         return ForceResult(energy_ev=energy, forces_ev_angstrom=forces)
 
 class HarmonicSpringEngine:
@@ -443,7 +460,7 @@ def compute_crystalline_bulk(
         repeats[idx] -= 1
     sc_mat = np.diag(repeats)
 
-    phonon = Phonopy(primitive.to_phonopy_atoms(), supercell_matrix=sc_mat, calculator="vasp")
+    phonon = Phonopy(primitive.to_phonopy_atoms(), supercell_matrix=sc_mat, primitive_matrix="P", calculator="vasp")
     phonon.generate_displacements(distance=displacement_angstrom)
 
     # Subtract equilibrium residual forces on the undisplaced supercell for robustness on unrelaxed cells.

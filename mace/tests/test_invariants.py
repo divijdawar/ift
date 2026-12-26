@@ -85,6 +85,7 @@ def test_perfect_crystal_smoothly_recovers_ballistic_limit_without_special_branc
     assert math.isinf(res["k_excess_shear_n_m3"])
     assert res["tau_amm"] == pytest.approx(1.0, rel=1e-12)
     np.testing.assert_allclose(res["g_inelastic_w_m2_k"], 0.0, atol=1e-9)
+    np.testing.assert_allclose(res["g_inelastic_w_m2_k"] / res["g_elastic_w_m2_k"], 0.0, atol=1e-12)
     assert np.all(np.isinf(res["g_ep_w_m2_k"]))
     np.testing.assert_allclose(res["g_w_m2_k"], expected_ballistic, rtol=5e-4, atol=0.0)
 
