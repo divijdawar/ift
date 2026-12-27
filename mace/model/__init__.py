@@ -29,6 +29,8 @@ from model.structure import (
     write_extxyz,
 )
 from model.transport import (
+    PROBE_MODES,
+    SHEAR_MODES,
     BulkThermalData,
     InterfaceData,
     InterlayerData,
@@ -58,7 +60,9 @@ __all__ = [
     "InterlayerData",
     "LayerSpec",
     "MaceForceEngine",
+    "PROBE_MODES",
     "ReferenceBondSpringEngine",
+    "SHEAR_MODES",
     "SegmentedStack",
     "UniversalParams",
     "bulk_metal_g_ep",

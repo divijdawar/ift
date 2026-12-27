@@ -428,3 +428,49 @@ def test_slack_absolute_reference_no_primitive_cell_double_counting_and_metal_ka
     assert tic.evaluate_kappa(t300)[0] == pytest.approx(21.0, rel=5e-2)
     assert ti_am.evaluate_kappa(t300)[0] > 5.0
     assert bulk_metal_kappa(ti_am, t300)[0] == pytest.approx(21.9 * 0.35, rel=5e-2)
+
+def test_selectable_shear_modes_probe_modes_and_inelastic_toggle_preserve_invariants():
+    bulks = _sample_bulks()
+    al, si = bulks["Al"], bulks["Si"]
+    temps = np.array([100.0, 300.0, 700.0])
+    params = UniversalParams(c_eta=1.0, c_k=1.0, alpha_inel=0.25)
+
+    k_harm_n = 2.0 * al.bulk_stiffness_normal_n_m3 * si.bulk_stiffness_normal_n_m3 / (
+        al.bulk_stiffness_normal_n_m3 + si.bulk_stiffness_normal_n_m3
+    )
+    k_harm_s = 2.0 * al.bulk_stiffness_shear_n_m3 * si.bulk_stiffness_shear_n_m3 / (
+        al.bulk_stiffness_shear_n_m3 + si.bulk_stiffness_shear_n_m3
+    )
+
+    # Case 1: collapsed rigid shear (r_S = 0.05 < r_N = 0.65).
+    itf_soft_s = InterfaceData(al, si, k_normal_n_m3=0.65 * k_harm_n, k_shear_n_m3=0.05 * k_harm_s, mismatch_length_m=0.45e-10)
+    r_rig = single_interface_conductance(itf_soft_s, temps, params, shear_mode="rigid")
+    r_flr = single_interface_conductance(itf_soft_s, temps, params, shear_mode="adhesion_floor")
+    r_nrm = single_interface_conductance(itf_soft_s, temps, params, shear_mode="normal_scaled")
+    r_non = single_interface_conductance(itf_soft_s, temps, params, shear_mode="none")
+    assert np.all(r_rig["g_w_m2_k"] < r_flr["g_w_m2_k"])
+    np.testing.assert_allclose(r_flr["g_w_m2_k"], r_nrm["g_w_m2_k"], rtol=1e-12)
+    assert np.all(r_flr["g_w_m2_k"] < r_non["g_w_m2_k"])
+    assert r_flr["k_shear_ratio"] == pytest.approx(0.05, rel=1e-6)
+    assert r_flr["k_shear_eff_ratio"] == pytest.approx(0.65, rel=1e-6)
+
+    # Case 2: strong covalent shear (r_S = 0.90 > r_N = 0.65) -> adhesion_floor preserves rigid shear.
+    itf_stiff_s = InterfaceData(al, si, k_normal_n_m3=0.65 * k_harm_n, k_shear_n_m3=0.90 * k_harm_s, mismatch_length_m=0.45e-10)
+    r_stiff_rig = single_interface_conductance(itf_stiff_s, temps, params, shear_mode="rigid")
+    r_stiff_flr = single_interface_conductance(itf_stiff_s, temps, params, shear_mode="adhesion_floor")
+    r_stiff_nrm = single_interface_conductance(itf_stiff_s, temps, params, shear_mode="normal_scaled")
+    np.testing.assert_allclose(r_stiff_flr["g_w_m2_k"], r_stiff_rig["g_w_m2_k"], rtol=1e-12)
+    assert np.all(r_stiff_flr["g_w_m2_k"] > r_stiff_nrm["g_w_m2_k"])
+
+    # Case 3: broken-bond (K_N = K_S = 0) gives G = 0 across all 4 shear modes, and 2p / elastic-only toggle cleanly.
+    vac = InterfaceData(al, si, k_normal_n_m3=0.0, k_shear_n_m3=0.0)
+    for mode in ("rigid", "adhesion_floor", "normal_scaled", "none"):
+        np.testing.assert_array_equal(single_interface_conductance(vac, temps, params, shear_mode=mode)["g_w_m2_k"], 0.0)
+
+    r_2p = single_interface_conductance(itf_soft_s, temps, params, shear_mode="adhesion_floor", probe_mode="2p")
+    np.testing.assert_allclose(r_2p["g_phonon_w_m2_k"], r_2p["g_phonon_2p_w_m2_k"], rtol=1e-12)
+    assert np.all(r_flr["g_w_m2_k"] > r_2p["g_w_m2_k"])
+
+    r_el = single_interface_conductance(itf_soft_s, temps, params, shear_mode="adhesion_floor", probe_mode="2p", inelastic_enabled=False)
+    np.testing.assert_array_equal(r_el["g_inelastic_w_m2_k"], 0.0)
+    assert np.all(r_el["g_w_m2_k"] < r_2p["g_w_m2_k"])

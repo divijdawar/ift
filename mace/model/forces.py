@@ -67,12 +67,17 @@ class MaceForceEngine:
         self._device = device
         self._default_dtype = str(default_dtype)
         self._calc: Any = None
+        self._cueq_enabled: bool = False
 
     @property
     def name(self) -> str:
         tag = Path(self._model).name if Path(self._model).exists() else self._model
         disp = f"+d3{self._d3_damping}" if self._dispersion else ""
         return f"mace:{tag}{disp}:{self._default_dtype}"
+
+    @property
+    def cueq_enabled(self) -> bool:
+        return self._cueq_enabled
 
     def _ensure_calculator(self) -> Any:
         if self._calc is not None:
@@ -106,9 +111,10 @@ class MaceForceEngine:
                 try:
                     import cuequivariance_ops_torch  # noqa: F401
                 except ImportError:
-                    pass
+                    self._cueq_enabled = False
                 else:
                     kwargs["enable_cueq"] = True
+                    self._cueq_enabled = True
             self._calc = mace_mp(**kwargs)
             self._device_resolved = device
         return self._calc
@@ -1201,6 +1207,8 @@ class FeatureCache:
         key: str,
         interfaces: list[InterfaceData],
         interlayers: list[InterlayerData],
+        *,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         json_path, npz_path = self._key_path(key)
         arrays: dict[str, NDArray[np.float64]] = {}
@@ -1239,6 +1247,8 @@ class FeatureCache:
             return idx
 
         payload = {
+            "cache_key": key,
+            "meta": dict(metadata or {}),
             "bulks": bulk_list,
             "interfaces": [
                 {
@@ -1271,10 +1281,11 @@ class FeatureCache:
         np.savez_compressed(npz_path, **arrays)
         json_path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
-    def load_stack_features(self, key: str) -> tuple[list[InterfaceData], list[InterlayerData]] | None:
-        json_path, npz_path = self._key_path(key)
-        if not json_path.is_file() or not npz_path.is_file():
-            return None
+    def load_entry_paths(
+        self,
+        json_path: Path,
+        npz_path: Path,
+    ) -> tuple[list[InterfaceData], list[InterlayerData], dict[str, Any]]:
         payload = json.loads(json_path.read_text(encoding="utf-8"))
         with np.load(npz_path) as data:
             bulks = [
@@ -1328,7 +1339,27 @@ class FeatureCache:
             )
             for layer in payload["interlayers"]
         ]
+        return interfaces, interlayers, dict(payload.get("meta", {}))
+
+    def load_stack_features(self, key: str) -> tuple[list[InterfaceData], list[InterlayerData]] | None:
+        json_path, npz_path = self._key_path(key)
+        if not json_path.is_file() or not npz_path.is_file():
+            return None
+        interfaces, interlayers, _ = self.load_entry_paths(json_path, npz_path)
         return interfaces, interlayers
+
+    def list_entries(self) -> list[tuple[list[InterfaceData], list[InterlayerData], dict[str, Any]]]:
+        """Load every cached stack entry in this directory for offline transport ablations."""
+        entries: list[tuple[str, list[InterfaceData], list[InterlayerData], dict[str, Any]]] = []
+        for json_path in sorted(self._dir.glob("*.json")):
+            npz_path = json_path.with_suffix(".npz")
+            if not npz_path.is_file():
+                continue
+            interfaces, interlayers, meta = self.load_entry_paths(json_path, npz_path)
+            sort_key = str(meta.get("case_id") or json_path.stem)
+            entries.append((sort_key, interfaces, interlayers, meta))
+        entries.sort(key=lambda item: item[0])
+        return [(itfs, ils, meta) for _, itfs, ils, meta in entries]
 
 def extract_stack_features(
     stack: SegmentedStack,
@@ -1341,16 +1372,19 @@ def extract_stack_features(
     relax_interface: bool = True,
     cache: FeatureCache | None = None,
     stage_meta: dict[str, Any] | None = None,
+    cache_meta: dict[str, Any] | None = None,
 ) -> tuple[list[InterfaceData], list[InterlayerData]]:
     """Compute (or load from disk cache) all bulk and interface features for a segmented stack."""
-    # Include bulk-override cell hashes in cache key so left_cif/right_cif changes invalidate cleanly.
+    # Include bulk-override cell hashes, checkpoint identity, and transport axis/normal in cache key.
     override_sig = "|".join(
         layer.primitive_cell.content_hash() if layer.primitive_cell is not None else (layer.core_structure.content_hash() if layer.core_structure is not None else "bridge")
         for layer in stack.layers
     )
+    normal_sig = tuple(np.round(stack.normal, 5).tolist())
     cache_key = (
-        f"v5|{stack.structure.content_hash()}|{override_sig}|{engine.name}|"
-        f"{mesh_numbers}|{bin_width_thz}|{crop_half_width_angstrom}|{delta_angstrom}|{relax_interface}"
+        f"v6|{stack.structure.content_hash()}|{override_sig}|{engine.name}|"
+        f"{stack.axis}|{normal_sig}|{mesh_numbers}|{bin_width_thz}|"
+        f"{crop_half_width_angstrom}|{delta_angstrom}|{relax_interface}"
     )
     if cache is not None:
         cached = cache.load_stack_features(cache_key)
@@ -1483,7 +1517,7 @@ def extract_stack_features(
         for layer_idx in stack.interlayer_indices
     ]
     if cache is not None:
-        cache.save_stack_features(cache_key, interfaces, interlayers)
+        cache.save_stack_features(cache_key, interfaces, interlayers, metadata=cache_meta)
     if stage_meta is not None:
         stage_meta.update({
             "cache_hit": False,

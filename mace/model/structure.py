@@ -91,9 +91,11 @@ def canonical_phase_name(composition: dict[str, float]) -> str:
         return "unknown"
     if len(composition) == 1:
         return next(iter(composition))
-    if is_organic_polymer(composition) and set(composition) == {"C", "H", "O"}:
-        c, h, o = composition["C"], composition["H"], composition["O"]
-        if abs(c / o - 2.5) < 0.8 and abs(h / o - 4.0) < 1.2:
+    if is_organic_polymer(composition):
+        c = composition.get("C", 0.0)
+        h = composition.get("H", 0.0)
+        o = composition.get("O", 0.0)
+        if (c + h + o) >= 0.95 and o > 0.0 and abs(c / o - 2.5) < 0.8 and abs(h / o - 4.0) < 1.2:
             return "PMMA"
     # Sort metals first, then non-metals alphabetically.
     ordered = sorted(composition.items(), key=lambda item: (item[0] not in METALLIC_ELEMENTS, item[0]))
@@ -510,6 +512,155 @@ def _merge_regions(
         collapsed.append((arr, comp, z_min, z_max))
     return collapsed
 
+_ORGANIC_SURFACE_ELEMENTS: frozenset[str] = frozenset({"H", "C", "O", "N", "F", "S", "Cl"})
+
+def _region_from_indices(
+    structure: AtomStructure,
+    indices: NDArray[np.intp],
+    z_coords: NDArray[np.float64],
+) -> tuple[NDArray[np.intp], dict[str, float], float, float]:
+    counts = Counter(structure.symbols[int(i)] for i in indices)
+    total = float(indices.size)
+    comp = {el: cnt / total for el, cnt in sorted(counts.items())}
+    z_sub = z_coords[indices]
+    return indices, comp, float(z_sub.min()), float(z_sub.max())
+
+def _covalently_connected_to_polymer(
+    structure: AtomStructure,
+    polymer_indices: NDArray[np.intp],
+    candidate_indices: NDArray[np.intp],
+    axis: int,
+    normal: NDArray[np.float64],
+    z_coords: NDArray[np.float64],
+    *,
+    h_bond_cutoff_angstrom: float = 1.35,
+    heavy_bond_cutoff_angstrom: float = 1.85,
+) -> NDArray[np.bool_]:
+    """Return boolean mask of candidate organic atoms covalently bonded (BFS) to polymer_indices."""
+    n_cand = candidate_indices.size
+    if n_cand == 0 or polymer_indices.size == 0:
+        return np.zeros(n_cand, dtype=bool)
+    z_cand = z_coords[candidate_indices]
+    z_poly = z_coords[polymer_indices]
+    near_seed = polymer_indices[(z_poly >= float(z_cand.min()) - 3.5) & (z_poly <= float(z_cand.max()) + 3.5)]
+    if near_seed.size == 0:
+        return np.zeros(n_cand, dtype=bool)
+
+    other = [ax for ax in (0, 1, 2) if ax != axis]
+    ab = structure.lattice_angstrom[other]
+    ab_proj = ab - np.outer(ab @ normal, normal)
+    frac_2d = (structure.scaled_positions() % 1.0)[:, other]
+    is_h = np.array([sym == "H" for sym in structure.symbols], dtype=bool)
+    is_org = np.array([sym in _ORGANIC_SURFACE_ELEMENTS for sym in structure.symbols], dtype=bool)
+
+    attached = np.zeros(n_cand, dtype=bool)
+    frontier = near_seed[is_org[near_seed]]
+    h_cut2 = h_bond_cutoff_angstrom**2
+    heavy_cut2 = heavy_bond_cutoff_angstrom**2
+    while frontier.size > 0 and not np.all(attached):
+        rem_pos = np.nonzero(~attached)[0]
+        rem_ids = candidate_indices[rem_pos]
+        du = frac_2d[rem_ids, None, :] - frac_2d[None, frontier, :]
+        du -= np.rint(du)
+        d_xy = np.einsum("ijk,kl->ijl", du, ab_proj)
+        dz = z_coords[rem_ids, None] - z_coords[None, frontier]
+        d2 = np.sum(d_xy**2, axis=2) + dz**2
+        rem_h = is_h[rem_ids][:, None]
+        fr_h = is_h[frontier][None, :]
+        both_h = rem_h & fr_h
+        one_h = rem_h ^ fr_h
+        cut2 = np.where(both_h, -1.0, np.where(one_h, h_cut2, heavy_cut2))
+        newly = np.any((d2 > 1e-6) & (d2 <= cut2), axis=1)
+        if not np.any(newly):
+            break
+        hit_pos = rem_pos[newly]
+        attached[hit_pos] = True
+        frontier = candidate_indices[hit_pos]
+    return attached
+
+def _attach_covalent_polymer_surface_groups(
+    structure: AtomStructure,
+    raw_regions: list[tuple[NDArray[np.intp], dict[str, float], float, float]],
+    axis: int,
+    normal: NDArray[np.float64],
+    z_coords: NDArray[np.float64],
+) -> list[tuple[NDArray[np.intp], dict[str, float], float, float]]:
+    """Attach protruding polymer surface groups (-H, -CH3, etc.) via covalent connectivity.
+
+    Avoids turning polymer surface hydrogens into artificial adhesion bridges while leaving
+    physically disconnected interlayers (e.g. graphene or amorphous C across a vdW gap) intact.
+    Also cleans <5% single-atom boundary contamination between polymers and adjacent metal bridges.
+    """
+    if len(raw_regions) < 2 or not any(is_organic_polymer(reg[1]) for reg in raw_regions):
+        return raw_regions
+
+    regions = list(raw_regions)
+    changed = True
+    while changed and len(regions) >= 2:
+        changed = False
+        for i in range(len(regions)):
+            arr_i, comp_i, _, _ = regions[i]
+            if is_organic_polymer(comp_i) or not set(comp_i).issubset(_ORGANIC_SURFACE_ELEMENTS):
+                continue
+            for nb in (i - 1, i + 1):
+                if nb < 0 or nb >= len(regions) or not is_organic_polymer(regions[nb][1]):
+                    continue
+                connected = _covalently_connected_to_polymer(structure, regions[nb][0], arr_i, axis, normal, z_coords)
+                if not np.any(connected):
+                    continue
+                if float(np.mean(connected)) >= 0.80:
+                    merged_idx = np.concatenate([regions[nb][0], arr_i])
+                    regions[nb] = _region_from_indices(structure, merged_idx, z_coords)
+                    regions.pop(i)
+                else:
+                    merged_idx = np.concatenate([regions[nb][0], arr_i[connected]])
+                    regions[nb] = _region_from_indices(structure, merged_idx, z_coords)
+                    regions[i] = _region_from_indices(structure, arr_i[~connected], z_coords)
+                changed = True
+                break
+            if changed:
+                break
+
+    # Clean trace (<5%) boundary atoms exchanged between an organic polymer and an adjacent metal layer.
+    for idx in range(len(regions) - 1):
+        left_is_poly = is_organic_polymer(regions[idx][1])
+        right_is_poly = is_organic_polymer(regions[idx + 1][1])
+        if left_is_poly == right_is_poly:
+            continue
+        p_i, m_i = (idx, idx + 1) if left_is_poly else (idx + 1, idx)
+        arr_p, comp_p, z_p_lo, z_p_hi = regions[p_i]
+        arr_m, comp_m, z_m_lo, z_m_hi = regions[m_i]
+        metal_frac_m = sum(frac for el, frac in comp_m.items() if el in METALLIC_ELEMENTS)
+        if metal_frac_m < 0.85:
+            continue
+        metal_els = {el for el, frac in comp_m.items() if el in METALLIC_ELEMENTS and frac >= 0.1}
+
+        # Reassign stray metal atoms (<3% of polymer) near the metal boundary back to the metal layer.
+        z_edge = z_m_lo if m_i > p_i else z_m_hi
+        stray_m_mask = np.array(
+            [(structure.symbols[int(a)] in metal_els) and (abs(z_coords[int(a)] - z_edge) <= 3.0) for a in arr_p],
+            dtype=bool,
+        )
+        if np.any(stray_m_mask) and float(np.mean(stray_m_mask)) < 0.03:
+            arr_m = np.concatenate([arr_m, arr_p[stray_m_mask]])
+            arr_p = arr_p[~stray_m_mask]
+            regions[p_i] = _region_from_indices(structure, arr_p, z_coords)
+            regions[m_i] = _region_from_indices(structure, arr_m, z_coords)
+
+        # Reassign stray covalently-bonded organic atoms (<5% of metal) back to the polymer.
+        org_in_m_pos = np.array([k for k, a in enumerate(arr_m) if structure.symbols[int(a)] in _ORGANIC_SURFACE_ELEMENTS], dtype=np.intp)
+        if org_in_m_pos.size > 0 and (org_in_m_pos.size / arr_m.size) < 0.05:
+            cand_org = arr_m[org_in_m_pos]
+            bonded = _covalently_connected_to_polymer(structure, arr_p, cand_org, axis, normal, z_coords)
+            if np.any(bonded):
+                move_pos = set(org_in_m_pos[bonded].tolist())
+                keep_m = np.array([k not in move_pos for k in range(arr_m.size)], dtype=bool)
+                arr_p = np.concatenate([arr_p, cand_org[bonded]])
+                arr_m = arr_m[keep_m]
+                regions[p_i] = _region_from_indices(structure, arr_p, z_coords)
+                regions[m_i] = _region_from_indices(structure, arr_m, z_coords)
+    return regions
+
 def _spglib_primitive(
     structure: AtomStructure,
     symprecs: tuple[float, ...] = (5e-2, 1.5e-1, 2.5e-1),
@@ -922,7 +1073,7 @@ def segment_structure(
         z_coords = z_raw.copy()
 
     slices = _cluster_z_slices(z_coords, structure.symbols)
-    raw_regions = _merge_regions(slices)
+    raw_regions = _attach_covalent_polymer_surface_groups(structure, _merge_regions(slices), axis, normal, z_coords)
 
     # Reunite a single wrapped boundary plane (thickness < 2.5 A at z ~ 0 / height) with its matching
     # opposite-end lead, while preserving genuine repeating stacks like Si/Ge/Si where both ends are real slabs.
@@ -933,7 +1084,7 @@ def segment_structure(
             shift = (raw_regions[-1][2] - 0.1) if last_span <= first_span else (raw_regions[0][3] + 0.1)
             z_coords = (z_coords - shift) % height
             slices = _cluster_z_slices(z_coords, structure.symbols)
-            raw_regions = _merge_regions(slices)
+            raw_regions = _attach_covalent_polymer_surface_groups(structure, _merge_regions(slices), axis, normal, z_coords)
 
     # Helper to classify an explicit clean bulk CIF (e.g. left_cif / right_cif from context).
     def _bulk_override(ref_struct: AtomStructure | None, layer_comp: dict[str, float]) -> tuple[bool, AtomStructure | None, AtomStructure] | None:

@@ -10,6 +10,7 @@ import pytest
 
 import inspect_diag as inspect_diag_mod
 import predict as predict_mod
+import run_ablations as ablations_mod
 import smoke_test as smoke_mod
 from model.forces import HarmonicSpringEngine, MaceForceEngine
 from model.structure import AtomStructure, write_extxyz
@@ -233,3 +234,60 @@ def test_stage_0_to_5_diagnostics_jsonl_sink_cache_and_viewer(tmp_path, capsys, 
     assert "al_cu_cached" in summary_out
     assert "broken_case" in summary_out
     assert "STAGE 5: CONDUCTANCE WATERFALL" in summary_out
+
+def test_ift_cache_dir_env_var_and_16_variant_offline_ablation_runner(tmp_path, capsys, monkeypatch):
+    a = 4.0
+    r_nn = a / math.sqrt(2.0)
+    engine = HarmonicSpringEngine(
+        {("Al", "Al"): (2.0, r_nn, 3.2), ("Cu", "Cu"): (2.5, r_nn, 3.2), ("Al", "Cu"): (1.2, r_nn, 3.2)},
+        engine_name="ablation-spring",
+    )
+    bilayer_path = write_extxyz(_fcc_bilayer("Al", "Cu", a, 3), tmp_path / "al_cu.extxyz")
+    left_cif = write_extxyz(_fcc_crystal("Al", a, 1), tmp_path / "left_al.extxyz")
+    right_cif = write_extxyz(_fcc_crystal("Cu", a, 1), tmp_path / "right_cu.extxyz")
+    cache_dir = tmp_path / "persisted_cache"
+    out_dir = tmp_path / "ablation_jsons"
+
+    monkeypatch.setenv("IFT_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("IFT_SHEAR_MODE", "adhesion_floor")
+    monkeypatch.setenv("IFT_PROBE_MODE", "2p")
+    det = predict_mod.predict_detailed(
+        bilayer_path,
+        [100.0, 300.0, 700.0],
+        context={
+            "id": "al_si111_sharp",
+            "engine": engine,
+            "left_cif": left_cif,
+            "right_cif": right_cif,
+            "mesh_numbers": (6, 6, 6),
+        },
+    )
+    assert det["diagnostics"]["run"]["shear_mode"] == "adhesion_floor"
+    assert det["diagnostics"]["run"]["probe_mode"] == "2p"
+    assert list(cache_dir.glob("*.json")) and list(cache_dir.glob("*.npz"))
+
+    # Replay all 16 combinations offline with zero engine calls and verify score.py JSON export.
+    grid = ablations_mod.evaluate_ablation_grid(cache_dir, out_dir=out_dir)
+    assert len(grid) == 16
+    assert len(list(out_dir.glob("*.json"))) == 16
+    sample_json = json.loads((out_dir / "adhesion_floor__2p__inel.json").read_text(encoding="utf-8"))
+    assert sample_json["harness"] == "05-2"
+    np.testing.assert_allclose(sample_json["answers"]["al_si111_sharp"]["G"], det["g_mw_m2_k"], rtol=1e-12)
+
+    ablations_mod.main([str(cache_dir)])
+    table = capsys.readouterr().out
+    assert "adhesion_floor__2p__inel" in table
+    assert "rigid__4p__inel" in table
+
+    # Multiline errors stay single-line in inspect_diag summary.
+    err_summary = inspect_diag_mod.summarize_records([
+        {
+            "status": "error",
+            "error_type": "RuntimeError",
+            "error": "line 1 traceback\nline 2 details\nRuntimeError: CUDA out of memory",
+            "diagnostics": {"run": {"case_id": "oom_case", "cueq_enabled": False}},
+        }
+    ])
+    err_lines = [ln for ln in err_summary.splitlines() if ln.startswith("oom_case")]
+    assert len(err_lines) == 1
+    assert "CUDA out of memory" in err_lines[0]

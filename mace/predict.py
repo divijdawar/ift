@@ -33,6 +33,8 @@ from model.structure import (
     segment_structure,
 )
 from model.transport import (
+    PROBE_MODES,
+    SHEAR_MODES,
     BulkThermalData,
     InterfaceData,
     InterlayerData,
@@ -173,6 +175,10 @@ def _fallback_predict(
     left_bulk: AtomStructure | None,
     right_bulk: AtomStructure | None,
     run_meta: Mapping[str, Any] | None = None,
+    *,
+    shear_mode: str = "rigid",
+    probe_mode: str = "4p",
+    inelastic_enabled: bool = True,
 ) -> dict[str, Any]:
     warnings.warn(f"Falling back to Debye estimate because MACE/physics pipeline failed: {reason}", RuntimeWarning, stacklevel=3)
     stack = segment_structure(
@@ -209,7 +215,15 @@ def _fallback_predict(
         )
         for idx in stack.interlayer_indices
     ]
-    result = stack_conductance(interfaces, interlayers, temperatures, params)
+    result = stack_conductance(
+        interfaces,
+        interlayers,
+        temperatures,
+        params,
+        shear_mode=shear_mode,
+        probe_mode=probe_mode,
+        inelastic_enabled=inelastic_enabled,
+    )
     return _format_result(
         result,
         stack,
@@ -312,10 +326,15 @@ def _serialize_diagnostics(
                 "eta_eff_angstrom": itf["eta_eff_m"] * 1e10,
                 "k_normal_n_m3": _safe_float(itf["k_normal_n_m3"]),
                 "k_shear_n_m3": _safe_float(itf["k_shear_n_m3"]),
+                "k_shear_eff_n_m3": _safe_float(itf["k_shear_eff_n_m3"]),
                 "k_excess_normal_n_m3": _safe_float(itf["k_excess_normal_n_m3"]),
                 "k_excess_shear_n_m3": _safe_float(itf["k_excess_shear_n_m3"]),
                 "k_normal_ratio": itf["k_normal_ratio"],
                 "k_shear_ratio": itf["k_shear_ratio"],
+                "k_shear_eff_ratio": itf["k_shear_eff_ratio"],
+                "shear_mode": itf["shear_mode"],
+                "probe_mode": itf["probe_mode"],
+                "inelastic_enabled": itf["inelastic_enabled"],
                 "k_normal_saturated": itf["k_normal_saturated"],
                 "k_shear_saturated": itf["k_shear_saturated"],
                 "omega_k_l_thz": None if math.isinf(itf["omega_k_l_rad_s"]) else itf["omega_k_l_rad_s"] / (2 * np.pi * 1e12),
@@ -399,15 +418,22 @@ def predict_detailed(
     t_load_s = time.perf_counter() - t_load0
 
     relax_flag = bool(ctx.get("relax_interface", True))
+    shear_mode = str(ctx.get("shear_mode") or os.environ.get("IFT_SHEAR_MODE", "rigid"))
+    probe_mode = str(ctx.get("probe_mode") or os.environ.get("IFT_PROBE_MODE", "4p"))
+    inelastic_enabled = bool(ctx.get("inelastic_enabled", os.environ.get("IFT_INELASTIC", "1") != "0"))
     run_meta: dict[str, Any] = {
         "case_id": ctx.get("id"),
         "cif_path": None if isinstance(cif_path, AtomStructure) else str(cif_path),
         "engine": None,
         "engine_reused": bool(ctx.get("engine") is not None or _engine_cache_key(ctx) in _ENGINE_CACHE),
+        "cueq_enabled": None,
         "used_left_cif": left_bulk is not None,
         "used_right_cif": right_bulk is not None,
         "periodic_along_c": ctx.get("periodic_along_c"),
         "relax_interface": relax_flag,
+        "shear_mode": shear_mode,
+        "probe_mode": probe_mode,
+        "inelastic_enabled": inelastic_enabled,
         "cache_hit": False,
         "peak_vram_gb": None,
         "timings_s": {"load": round(t_load_s, 3)},
@@ -425,11 +451,21 @@ def predict_detailed(
 
         engine = _resolve_engine(ctx)
         run_meta["engine"] = engine.name
-        cache_dir = ctx.get("cache_dir")
-        cache = FeatureCache(cache_dir) if cache_dir is not None else None
+        cache_dir = ctx.get("cache_dir") or os.environ.get("IFT_CACHE_DIR")
+        cache = FeatureCache(cache_dir) if cache_dir else None
         raw_mesh = ctx.get("mesh_numbers")
         mesh_numbers = tuple(int(m) for m in raw_mesh) if raw_mesh is not None else None
         stage_meta: dict[str, Any] = {}
+        cache_meta = {
+            "case_id": ctx.get("id"),
+            "cif_path": None if isinstance(cif_path, AtomStructure) else str(cif_path),
+            "temperatures_k": temps.tolist(),
+            "engine": engine.name,
+            "transport_axis": stack.axis,
+            "normal": stack.normal.tolist(),
+            "n_atoms": len(stack.structure),
+            "layers": [layer.name for layer in stack.layers],
+        }
         interfaces, interlayers = extract_stack_features(
             stack,
             engine,
@@ -440,9 +476,19 @@ def predict_detailed(
             relax_interface=relax_flag,
             cache=cache,
             stage_meta=stage_meta,
+            cache_meta=cache_meta,
         )
+        run_meta["cueq_enabled"] = getattr(engine, "cueq_enabled", None)
         t_trans0 = time.perf_counter()
-        result = stack_conductance(interfaces, interlayers, temps, params)
+        result = stack_conductance(
+            interfaces,
+            interlayers,
+            temps,
+            params,
+            shear_mode=shear_mode,
+            probe_mode=probe_mode,
+            inelastic_enabled=inelastic_enabled,
+        )
         t_transport_s = time.perf_counter() - t_trans0
 
         run_meta["cache_hit"] = bool(stage_meta.get("cache_hit", False))
@@ -484,7 +530,19 @@ def predict_detailed(
                 ctx,
             )
             raise
-        output = _fallback_predict(structure, temps, params, str(error), transport_axis, left_bulk, right_bulk, run_meta)
+        output = _fallback_predict(
+            structure,
+            temps,
+            params,
+            str(error),
+            transport_axis,
+            left_bulk,
+            right_bulk,
+            run_meta,
+            shear_mode=shear_mode,
+            probe_mode=probe_mode,
+            inelastic_enabled=inelastic_enabled,
+        )
         _maybe_write_diag_log({"status": "fallback", **_to_json_payload(output)}, ctx)
         return output
 
@@ -512,6 +570,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--bin-width", type=float, default=0.1, metavar="THZ")
     parser.add_argument("--crop-half-width", type=float, default=24.0, metavar="ANGSTROM")
     parser.add_argument("--no-relax", action="store_true", help="Disable conditional local interface relaxation")
+    parser.add_argument("--shear-mode", choices=SHEAR_MODES, default=None, help="Shear stiffness mode in transport.py")
+    parser.add_argument("--probe-mode", choices=PROBE_MODES, default=None, help="4-probe Kapitza or 2-probe Landauer")
+    parser.add_argument("--no-inelastic", action="store_true", help="Disable inelastic phonon channel")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Directory for cached bulk/interface features")
     parser.add_argument("--diag-log", type=Path, default=None, help="Append JSONL diagnostic record to this path")
     parser.add_argument("--allow-fallback", action="store_true", help="Allow Debye fallback if force evaluation fails")
@@ -527,6 +588,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "relax_interface": not args.no_relax,
         "allow_fallback": args.allow_fallback,
     }
+    if args.shear_mode is not None:
+        context["shear_mode"] = args.shear_mode
+    if args.probe_mode is not None:
+        context["probe_mode"] = args.probe_mode
+    if args.no_inelastic:
+        context["inelastic_enabled"] = False
     if args.mesh is not None:
         context["mesh_numbers"] = tuple(args.mesh)
     if args.left_cif is not None:

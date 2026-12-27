@@ -21,13 +21,17 @@ def _case_name(rec: dict[str, Any]) -> str:
         return Path(str(run["cif_path"])).stem
     return "unknown"
 
+def _compact_error(message: str) -> str:
+    lines = [ln.strip() for ln in str(message).splitlines() if ln.strip()]
+    return lines[-1][:140] if lines else ""
+
 def summarize_records(records: list[dict[str, Any]], target_temp_k: float = 300.0) -> str:
     """Format Stage 0-5 diagnostic tables from parsed JSONL records."""
     lines: list[str] = []
 
     lines.append(f"=== STAGE 0: RUN, TIMINGS & TOTAL CONDUCTANCE (nearest T={target_temp_k:g} K) ===")
     lines.append(
-        f"{'case':20s} {'st':4s} {'atoms':>5s} {'tot_s':>6s} {'bulk':>5s} {'rel':>5s} {'stf':>5s} "
+        f"{'case':20s} {'st':4s} {'cq':2s} {'atoms':>5s} {'tot_s':>6s} {'bulk':>5s} {'rel':>5s} {'stf':>5s} "
         f"{'vram':>5s} {'T_K':>5s} {'G_tot':>7s} {'G_bnd':>7s}  layers"
     )
     for rec in records:
@@ -36,8 +40,10 @@ def summarize_records(records: list[dict[str, Any]], target_temp_k: float = 300.
         diag = rec.get("diagnostics", {})
         run = diag.get("run", {})
         t = run.get("timings_s", {})
+        cq_val = run.get("cueq_enabled")
+        cq = "Y" if cq_val is True else ("N" if cq_val is False else "-")
         if status == "erro":
-            lines.append(f"{name:20s} ERR  {rec.get('error_type', '')}: {rec.get('error', '')}")
+            lines.append(f"{name:20s} ERR  {cq:2s} {rec.get('error_type', '')}: {_compact_error(rec.get('error', ''))}")
             continue
         temps = rec.get("temperatures_k", [])
         idx = _nearest_temp_index(temps, target_temp_k) if temps else 0
@@ -49,7 +55,7 @@ def summarize_records(records: list[dict[str, Any]], target_temp_k: float = 300.
             for ly in diag.get("layers", [])
         ]
         lines.append(
-            f"{name:20s} {status:4s} {diag.get('n_atoms', 0):5d} "
+            f"{name:20s} {status:4s} {cq:2s} {diag.get('n_atoms', 0):5d} "
             f"{_fmt(t.get('total'), '6.1f')} {_fmt(t.get('bulk'), '5.1f')} {_fmt(t.get('relax'), '5.1f')} "
             f"{_fmt(t.get('stiffness'), '5.1f')} {_fmt(run.get('peak_vram_gb'), '5.2f')} "
             f"{_fmt(t_k, '5.0f')} {_fmt(g_tot, '7.1f')} {_fmt(g_bnd, '7.1f')}  {', '.join(layer_tags)}"
@@ -58,7 +64,7 @@ def summarize_records(records: list[dict[str, Any]], target_temp_k: float = 300.
     lines.append("\n=== STAGES 3-4: RELAXATION, STIFFNESS & SUPERLUBRICITY CHECK ===")
     lines.append(
         f"{'case / interface':34s} {'fmax(i->f)':>13s} {'st':>3s} {'bnd':>3s} "
-        f"{'KN/Kb':>6s} {'KS/Kb':>6s} {'fKL':>6s} {'fKT':>6s} {'neg%':>5s} {'canc':>5s} {'gam':>5s}"
+        f"{'KN/Kb':>6s} {'KS/Kb':>6s} {'KSeff':>6s} {'fKL':>6s} {'fKT':>6s} {'neg%':>5s} {'canc':>5s} {'gam':>5s}"
     )
     for rec in records:
         if rec.get("status") == "error":
@@ -75,6 +81,7 @@ def summarize_records(records: list[dict[str, Any]], target_temp_k: float = 300.
             lines.append(
                 f"{tag:34s} {f_str:>13s} {int(itf.get('relax_steps', 0)):3d} {hit:>3s} "
                 f"{_fmt(itf.get('k_normal_ratio'), '6.2f')} {_fmt(itf.get('k_shear_ratio'), '6.2f')} "
+                f"{_fmt(itf.get('k_shear_eff_ratio'), '6.2f')} "
                 f"{_fmt(itf.get('omega_k_l_thz'), '6.1f')} {_fmt(itf.get('omega_k_t_thz'), '6.2f')} "
                 f"{_fmt(neg_pct, '5.0f')} {_fmt(stf.get('k_shear_cancel_ratio'), '5.1f')} "
                 f"{_fmt(itf.get('gamma_int'), '5.1f')}"

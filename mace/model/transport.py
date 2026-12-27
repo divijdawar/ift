@@ -705,12 +705,56 @@ def _normal_contact_factor(interface: InterfaceData) -> float:
         return 1.0
     return float(min(interface.k_normal_n_m3 * inv_harm, 1.0))
 
+SHEAR_MODES: tuple[str, ...] = ("rigid", "adhesion_floor", "normal_scaled", "none")
+PROBE_MODES: tuple[str, ...] = ("4p", "2p")
+
+def _effective_shear_stiffness(
+    k_normal_n_m3: float,
+    k_shear_n_m3: float,
+    k_bulk_n_a: float,
+    k_bulk_n_b: float,
+    k_bulk_s_a: float,
+    k_bulk_s_b: float,
+    shear_mode: str,
+) -> float:
+    """Resolve effective interfacial shear stiffness according to the selected transport shear_mode."""
+    if shear_mode == "rigid":
+        return k_shear_n_m3
+    if shear_mode == "none":
+        return 0.0 if (k_normal_n_m3 == 0.0 and k_shear_n_m3 == 0.0) else math.inf
+    inv_bulk_n = (0.0 if math.isinf(k_bulk_n_a) else 0.5 / k_bulk_n_a) + (
+        0.0 if math.isinf(k_bulk_n_b) else 0.5 / k_bulk_n_b
+    )
+    inv_bulk_s = (0.0 if math.isinf(k_bulk_s_a) else 0.5 / k_bulk_s_a) + (
+        0.0 if math.isinf(k_bulk_s_b) else 0.5 / k_bulk_s_b
+    )
+    if k_normal_n_m3 == 0.0:
+        k_s_from_n = 0.0
+    elif math.isinf(k_normal_n_m3) or inv_bulk_n == 0.0 or inv_bulk_s == 0.0:
+        k_s_from_n = math.inf
+    else:
+        r_n = k_normal_n_m3 * inv_bulk_n
+        k_s_from_n = r_n / inv_bulk_s
+    if shear_mode == "normal_scaled":
+        return float(k_s_from_n)
+    if shear_mode == "adhesion_floor":
+        return float(max(k_shear_n_m3, k_s_from_n))
+    raise ValueError(f"Unsupported shear_mode {shear_mode!r}; expected one of {SHEAR_MODES}.")
+
 def single_interface_conductance(
     interface: InterfaceData,
     temperatures_k: ArrayLike,
     params: UniversalParams | None = None,
+    *,
+    shear_mode: str = "rigid",
+    probe_mode: str = "4p",
+    inelastic_enabled: bool = True,
 ) -> dict[str, Any]:
     """Compute conductance and per-channel diagnostics for one interface."""
+    if shear_mode not in SHEAR_MODES:
+        raise ValueError(f"Unsupported shear_mode {shear_mode!r}; expected one of {SHEAR_MODES}.")
+    if probe_mode not in PROBE_MODES:
+        raise ValueError(f"Unsupported probe_mode {probe_mode!r}; expected one of {PROBE_MODES}.")
     temperatures = checked_temperatures(temperatures_k)
     active = params if params is not None else UniversalParams()
     left, right = interface.left, interface.right
@@ -736,8 +780,17 @@ def single_interface_conductance(
         specularity = np.exp(-4.0 * (c_eta_eta_over_c * centers) ** 2)
 
     # 3. Excess interfacial compliance and flux-weighted Prasher bonding B(omega).
+    k_shear_eff = _effective_shear_stiffness(
+        interface.k_normal_n_m3,
+        interface.k_shear_n_m3,
+        left.bulk_stiffness_normal_n_m3,
+        right.bulk_stiffness_normal_n_m3,
+        left.bulk_stiffness_shear_n_m3,
+        right.bulk_stiffness_shear_n_m3,
+        shear_mode,
+    )
     k_ex_n = _excess_stiffness(interface.k_normal_n_m3, left.bulk_stiffness_normal_n_m3, right.bulk_stiffness_normal_n_m3)
-    k_ex_s = _excess_stiffness(interface.k_shear_n_m3, left.bulk_stiffness_shear_n_m3, right.bulk_stiffness_shear_n_m3)
+    k_ex_s = _excess_stiffness(k_shear_eff, left.bulk_stiffness_shear_n_m3, right.bulk_stiffness_shear_n_m3)
     z_l_a = left.solid.density_kg_m3 * left.solid.longitudinal_m_s
     z_l_b = right.solid.density_kg_m3 * right.solid.longitudinal_m_s
     z_t_a = left.solid.density_kg_m3 * left.solid.transverse_m_s
@@ -800,15 +853,19 @@ def single_interface_conductance(
 
     theta_min = min(left.debye_temperature_k, right.debye_temperature_k)
     f_c = debye_heat_capacity_fraction(theta_min, temperatures)
-    activation = -np.expm1(-active.alpha_inel * (temperatures / theta_min) * f_c)
-    g_inelastic = activation * np.maximum(g_min_gap, 0.0)
+    if inelastic_enabled:
+        activation = -np.expm1(-active.alpha_inel * (temperatures / theta_min) * f_c)
+        g_inelastic = activation * np.maximum(g_min_gap, 0.0)
+    else:
+        activation = np.zeros_like(temperatures, dtype=float)
+        g_inelastic = np.zeros_like(g_elastic, dtype=float)
     g_phonon_2p = g_elastic + g_inelastic
 
     # 6. Separate 2-probe ballistic conductance from intrinsic 4-probe Kapitza boundary resistance
     # (Simons 1974; Landry & McGaughey PRB 2009) strictly pointwise per temperature using the
     # cancellation-free difference:
     #   R_kapitza = 0.5 * ((G_bal_A - G_2p)/(G_2p * G_bal_A) + (G_bal_B - G_2p)/(G_2p * G_bal_B)).
-    # Virtual self-interfaces explicitly report finite 2-probe ballistic conductance.
+    # Virtual self-interfaces (and probe_mode='2p') report 2-probe Landauer phonon conductance.
     diff_a = (low["g_bal_a_diff"] + c_mode @ ((phi_a - m_elastic) * d_omega_above)) - g_inelastic
     diff_b = (low["g_bal_b_diff"] + c_mode @ ((phi_b - m_elastic) * d_omega_above)) - g_inelastic
     term_a = np.divide(diff_a, g_phonon_2p * g_bal_a, out=np.full_like(diff_a, np.inf), where=(g_phonon_2p > 0.0) & (g_bal_a > 0.0))
@@ -817,6 +874,8 @@ def single_interface_conductance(
     r_kapitza = np.where(np.isfinite(r_diff), np.maximum(r_diff, 0.0), np.inf)
     if interface.is_virtual_self:
         r_kapitza = np.zeros_like(temperatures, dtype=float)
+        g_phonon = g_phonon_2p
+    elif probe_mode == "2p":
         g_phonon = g_phonon_2p
     else:
         g_phonon = np.where(
@@ -867,6 +926,11 @@ def single_interface_conductance(
         if (math.isfinite(interface.k_shear_n_m3) and inv_bulk_s > 0.0)
         else None
     )
+    k_shear_eff_ratio = (
+        float(k_shear_eff * inv_bulk_s)
+        if (math.isfinite(k_shear_eff) and inv_bulk_s > 0.0)
+        else None
+    )
     four_probe_amp = np.divide(
         g_phonon,
         g_phonon_2p,
@@ -876,6 +940,9 @@ def single_interface_conductance(
     return {
         "label": interface.label or f"{left.name}/{right.name}",
         "temperatures_k": temperatures,
+        "shear_mode": shear_mode,
+        "probe_mode": probe_mode,
+        "inelastic_enabled": inelastic_enabled,
         "g_w_m2_k": g_total,
         "r_k_m2_k_w": r_total,
         "r_kapitza_m2_k_w": r_kapitza,
@@ -904,12 +971,14 @@ def single_interface_conductance(
         "eta_eff_m": eta_eff,
         "k_normal_n_m3": interface.k_normal_n_m3,
         "k_shear_n_m3": interface.k_shear_n_m3,
+        "k_shear_eff_n_m3": k_shear_eff,
         "k_excess_normal_n_m3": k_ex_n,
         "k_excess_shear_n_m3": k_ex_s,
         "k_normal_ratio": k_normal_ratio,
         "k_shear_ratio": k_shear_ratio,
+        "k_shear_eff_ratio": k_shear_eff_ratio,
         "k_normal_saturated": bool(math.isinf(k_ex_n) and math.isfinite(interface.k_normal_n_m3) and inv_bulk_n > 0.0),
-        "k_shear_saturated": bool(math.isinf(k_ex_s) and math.isfinite(interface.k_shear_n_m3) and inv_bulk_s > 0.0),
+        "k_shear_saturated": bool(math.isinf(k_ex_s) and math.isfinite(k_shear_eff) and inv_bulk_s > 0.0),
         "omega_k_l_rad_s": omega_k_l,
         "omega_k_t_rad_s": omega_k_t,
         "inelastic_activation": activation,
@@ -926,6 +995,10 @@ def stack_conductance(
     interlayers: Sequence[InterlayerData],
     temperatures_k: ArrayLike,
     params: UniversalParams | None = None,
+    *,
+    shear_mode: str = "rigid",
+    probe_mode: str = "4p",
+    inelastic_enabled: bool = True,
 ) -> dict[str, Any]:
     """Compose interface and thick-interlayer resistances in series."""
     if not interfaces:
@@ -936,7 +1009,14 @@ def stack_conductance(
     r_boundary = np.zeros_like(temperatures, dtype=float)
     interface_reports = []
     for interface in interfaces:
-        report = single_interface_conductance(interface, temperatures, active)
+        report = single_interface_conductance(
+            interface,
+            temperatures,
+            active,
+            shear_mode=shear_mode,
+            probe_mode=probe_mode,
+            inelastic_enabled=inelastic_enabled,
+        )
         r_boundary = r_boundary + report["r_k_m2_k_w"]
         interface_reports.append(report)
 

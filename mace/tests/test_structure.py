@@ -357,3 +357,111 @@ def test_single_amorphous_region_not_labeled_perfect_crystal():
     assert len(stack.layers) == 1
     assert stack.layers[0].is_crystalline is False
     assert stack.is_perfect_crystal is False
+
+def test_polymer_covalent_surface_groups_merge_into_pmma_and_preserve_disconnected_graphene():
+    # Regression: protruding polymer -H / -CH3 groups must attach to PMMA by covalent connectivity
+    # (never creating fake H adhesion bridges), trace boundary Ti/H swaps must be cleaned up, and
+    # a physically disconnected carbon/graphene layer across a 3.3 A vdW gap must stay separate.
+    lx, ly = 12.0, 12.0
+    positions: list[list[float]] = []
+    symbols: list[str] = []
+
+    # 1) Si lead (z = 2.0 .. 11.0 A)
+    for iz in range(4):
+        for ix in range(4):
+            for iy in range(4):
+                positions.append([ix * 3.0, iy * 3.0, 2.0 + iz * 3.0])
+                symbols.append("Si")
+
+    # 2) Protruding polymer H layer (z = 13.6 A) covalently bonded (1.09 A) to PMMA C atoms at z = 14.69 A
+    for ix in range(4):
+        for iy in range(4):
+            positions.append([ix * 3.0 + 0.5, iy * 3.0 + 0.5, 13.6])
+            symbols.append("H")
+
+    # 3) PMMA interior (z = 14.69 .. 23.0 A) with stoichiometry ~C5H8O2
+    for iz in range(4):
+        z_c = 14.69 + iz * 2.5
+        for ix in range(4):
+            for iy in range(4):
+                x0, y0 = ix * 3.0 + 0.5, iy * 3.0 + 0.5
+                positions.append([x0, y0, z_c])
+                symbols.append("C")
+                positions.append([x0 + 1.0, y0, z_c + 0.4])
+                symbols.append("H")
+                if (ix + iy) % 2 == 0:
+                    positions.append([x0, y0 + 1.2, z_c + 0.2])
+                    symbols.append("O")
+                else:
+                    positions.append([x0, y0 + 1.0, z_c + 0.5])
+                    symbols.append("H")
+    # Stray Ti atom overlapping the top of PMMA + stray covalently-bonded H overlapping Ti
+    positions.append([1.0, 1.0, 23.1])
+    symbols.append("Ti")
+    positions.append([0.5, 0.5, 23.25])
+    symbols.append("H")
+
+    # 4) Thin Ti adhesion bridge (z = 24.5 .. 27.5 A)
+    for iz in range(2):
+        for ix in range(4):
+            for iy in range(4):
+                positions.append([ix * 3.0, iy * 3.0, 24.5 + iz * 2.4])
+                symbols.append("Ti")
+    # Add 1 stray H inside the Ti z-band covalently bonded (1.09 A) to PMMA C at z=22.19? Put C at 23.6 to bond.
+    positions.append([2.0, 2.0, 23.6])
+    symbols.append("C")
+    positions.append([2.0, 2.0, 24.65])
+    symbols.append("H")
+
+    # 5) Au lead (z = 29.8 .. 38.8 A)
+    for iz in range(4):
+        for ix in range(4):
+            for iy in range(4):
+                positions.append([ix * 3.0, iy * 3.0, 29.8 + iz * 2.8])
+                symbols.append("Au")
+
+    struct = AtomStructure(np.diag([lx, ly, 55.0]), np.asarray(positions, dtype=float), tuple(symbols))
+    stack = segment_structure(struct)
+
+    assert [ly_spec.name for ly_spec in stack.layers] == ["Si", "PMMA", "Ti", "Au"]
+    assert stack.layers[1].is_thin_bridge is False
+    assert stack.layers[2].is_thin_bridge is True
+    assert [itf.label for itf in stack.interfaces] == ["Si/PMMA", "PMMA/Ti/Au"]
+    assert stack.interfaces[0].bridge_indices.size == 0
+    assert stack.interfaces[1].bridge_indices.size == 33  # 32 Ti + 1 reassigned stray Ti
+
+    # Disconnected carbon/graphene layer across a 3.3 A vdW gap from PMMA must NOT be swallowed into PMMA.
+    g_pos: list[list[float]] = []
+    g_syms: list[str] = []
+    for iz in range(3):
+        for ix in range(4):
+            for iy in range(4):
+                g_pos.append([ix * 3.0, iy * 3.0, 2.0 + iz * 3.0])
+                g_syms.append("Si")
+    # Disconnected carbon sheet at z = 11.5 A, separated by 3.3 A from PMMA starting at z = 14.8 A.
+    for ix in range(4):
+        for iy in range(4):
+            g_pos.append([ix * 3.0, iy * 3.0, 11.5])
+            g_syms.append("C")
+    for iz in range(4):
+        z_c = 14.8 + iz * 2.4
+        for ix in range(4):
+            for iy in range(4):
+                g_pos.append([ix * 3.0, iy * 3.0, z_c])
+                g_syms.append("C")
+                g_pos.append([ix * 3.0 + 1.0, iy * 3.0, z_c + 0.3])
+                g_syms.append("H")
+                g_pos.append([ix * 3.0, iy * 3.0 + 1.0, z_c + 0.4])
+                g_syms.append("H")
+                if (ix + iy) % 2 == 0:
+                    g_pos.append([ix * 3.0 + 1.1, iy * 3.0 + 1.1, z_c + 0.2])
+                    g_syms.append("O")
+    for iz in range(3):
+        for ix in range(4):
+            for iy in range(4):
+                g_pos.append([ix * 3.0, iy * 3.0, 26.5 + iz * 2.8])
+                g_syms.append("Au")
+    g_struct = AtomStructure(np.diag([lx, ly, 45.0]), np.asarray(g_pos, dtype=float), tuple(g_syms))
+    g_stack = segment_structure(g_struct)
+    assert [ly_spec.name for ly_spec in g_stack.layers] == ["Si", "C", "PMMA", "Au"]
+    assert g_stack.interfaces[0].label == "Si/C/PMMA"
