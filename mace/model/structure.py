@@ -296,6 +296,7 @@ class LayerSpec:
     is_thin_bridge: bool
     primitive_cell: AtomStructure | None = None
     core_structure: AtomStructure | None = None
+    used_bulk_override: bool = False
 
 @dataclass(frozen=True)
 class InterfaceSpec:
@@ -311,6 +312,9 @@ class InterfaceSpec:
     mismatch_length_m: float
     label: str
     is_virtual_self: bool = False
+    exposed_left_count: int = 0
+    exposed_right_count: int = 0
+    gap_init_angstrom: float | None = None
 
 @dataclass(frozen=True)
 class SegmentedStack:
@@ -853,12 +857,16 @@ def _interface_roughness_and_mismatch(
     right_comp: dict[str, float],
     axis: int = 2,
     normal: NDArray[np.float64] | None = None,
+    diag: dict[str, int] | None = None,
 ) -> tuple[float, float]:
     """Compute 2D exposed-surface RMS roughness eta_geom (m) and lattice/mass mismatch eta_mismatch (m)."""
     area_a2 = area_m2 / (_ANGSTROM_TO_M**2)
     n_hat = normal if normal is not None else structure.axis_normal_and_area(axis)[0]
     near_left = _exposed_surface_atoms(structure, left_indices, z_coords, axis, n_hat, side="left")
     near_right = _exposed_surface_atoms(structure, right_indices, z_coords, axis, n_hat, side="right")
+    if diag is not None:
+        diag["exposed_left_count"] = int(near_left.size)
+        diag["exposed_right_count"] = int(near_right.size)
     rms_left = float(np.std(z_coords[near_left])) if near_left.size > 1 else 0.0
     rms_right = float(np.std(z_coords[near_right])) if near_right.size > 1 else 0.0
     eta_geom = math.hypot(rms_left, rms_right) * _ANGSTROM_TO_M
@@ -968,6 +976,7 @@ def segment_structure(
             is_thin_bridge=False,
             primitive_cell=prim,
             core_structure=core,
+            used_bulk_override=override is not None,
         )
         z_mid = 0.5 * (z_min + z_max)
         left_half = arr[z_coords[arr] < z_mid]
@@ -983,6 +992,9 @@ def segment_structure(
             mismatch_length_m=0.0,
             label=f"{layer.name}/{layer.name} ({'ballistic' if is_cryst else 'bulk'})",
             is_virtual_self=True,
+            exposed_left_count=0,
+            exposed_right_count=0,
+            gap_init_angstrom=0.0,
         )
         return SegmentedStack(
             structure=structure,
@@ -1019,6 +1031,7 @@ def segment_structure(
         is_intermixed = is_interior and (not is_bridge) and (not is_poly) and _is_intermixed_region(
             comp, raw_regions[idx - 1][1], raw_regions[idx + 1][1]
         )
+        used_override = False
         if is_bridge:
             is_cryst, prim, core = False, None, None
         else:
@@ -1029,6 +1042,7 @@ def segment_structure(
                 override = _bulk_override(right_bulk_structure, comp) or _bulk_override(left_bulk_structure, comp)
             if override is not None:
                 is_cryst, prim, core = override
+                used_override = True
             else:
                 is_cryst, prim, core = extract_bulk_primitive_cell(
                     structure, arr, axis, normal, z_coords, is_perfect_crystal=False
@@ -1051,6 +1065,7 @@ def segment_structure(
                 is_thin_bridge=is_bridge,
                 primitive_cell=prim,
                 core_structure=core,
+                used_bulk_override=used_override,
             )
         )
 
@@ -1110,6 +1125,7 @@ def segment_structure(
             bridge_indices = np.empty(0, dtype=np.intp)
             z_int = midpoints[idx]
             label = f"{left_layer.name}/{right_layer.name}"
+        surf_diag: dict[str, int] = {}
         eta_g, eta_m = _interface_roughness_and_mismatch(
             structure,
             left_ids,
@@ -1121,6 +1137,12 @@ def segment_structure(
             right_layer.composition,
             axis=axis,
             normal=normal,
+            diag=surf_diag,
+        )
+        gap_init = (
+            float(z_coords[right_ids].min() - z_coords[left_ids].max())
+            if (left_ids.size > 0 and right_ids.size > 0)
+            else None
         )
         interfaces.append(
             InterfaceSpec(
@@ -1133,6 +1155,9 @@ def segment_structure(
                 roughness_m=eta_g,
                 mismatch_length_m=eta_m,
                 label=label,
+                exposed_left_count=surf_diag.get("exposed_left_count", 0),
+                exposed_right_count=surf_diag.get("exposed_right_count", 0),
+                gap_init_angstrom=gap_init,
             )
         )
         idx = j

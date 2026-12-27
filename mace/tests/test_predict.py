@@ -8,6 +8,7 @@ import types
 import numpy as np
 import pytest
 
+import inspect_diag as inspect_diag_mod
 import predict as predict_mod
 import smoke_test as smoke_mod
 from model.forces import HarmonicSpringEngine, MaceForceEngine
@@ -145,3 +146,90 @@ def test_smoke_test_cli_runs_offline_with_spring_engine(tmp_path, capsys):
     entry = report["interfaces"][str(bilayer_path)]
     assert entry["g_300k_mw_m2_k"] > 0.0
     assert len(entry["crop_convergence"]) == 2
+
+def test_stage_0_to_5_diagnostics_jsonl_sink_cache_and_viewer(tmp_path, capsys, monkeypatch):
+    a = 4.0
+    r_nn = a / math.sqrt(2.0)
+    engine = HarmonicSpringEngine(
+        {("Al", "Al"): (2.0, r_nn, 3.2), ("Cu", "Cu"): (2.5, r_nn, 3.2), ("Al", "Cu"): (1.2, r_nn, 3.2)},
+        engine_name="diag-spring",
+    )
+    bilayer_path = write_extxyz(_fcc_bilayer("Al", "Cu", a, 3), tmp_path / "al_cu.extxyz")
+    left_cif = write_extxyz(_fcc_crystal("Al", a, 1), tmp_path / "left_al.extxyz")
+    right_cif = write_extxyz(_fcc_crystal("Cu", a, 1), tmp_path / "right_cu.extxyz")
+    diag_log = tmp_path / "logs" / "diag.jsonl"
+    cache_dir = tmp_path / "feat_cache"
+
+    monkeypatch.setenv("IFT_DIAG_LOG", str(diag_log))
+    ctx = {
+        "id": "al_cu_case_1",
+        "engine": engine,
+        "left_cif": left_cif,
+        "right_cif": right_cif,
+        "periodic_along_c": True,
+        "mesh_numbers": (6, 6, 6),
+        "cache_dir": cache_dir,
+    }
+    g_first = predict_mod.predict(bilayer_path, [100.0, 300.0], context=ctx)
+    assert isinstance(g_first, list) and len(g_first) == 2
+    assert capsys.readouterr().out == ""
+
+    # Second call hits FeatureCache and still logs full Stage 0-5 diagnostics cleanly.
+    g_second = predict_mod.predict(bilayer_path, [100.0, 300.0], context={**ctx, "id": "al_cu_cached"})
+    np.testing.assert_allclose(g_first, g_second, rtol=1e-12)
+
+    # Failing call records an error line before re-raising.
+    class _BrokenEngine:
+        name = "broken"
+        def evaluate(self, _structure):
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        predict_mod.predict(bilayer_path, [300.0], context={"id": "broken_case", "engine": _BrokenEngine()})
+
+    records = [json.loads(line) for line in diag_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 3
+    assert [r["status"] for r in records] == ["ok", "ok", "error"]
+
+    rec0 = records[0]
+    run0 = rec0["diagnostics"]["run"]
+    assert run0["case_id"] == "al_cu_case_1"
+    assert run0["engine"] == "diag-spring"
+    assert run0["used_left_cif"] is True
+    assert run0["used_right_cif"] is True
+    assert run0["cache_hit"] is False
+    assert all(run0["timings_s"][k] >= 0.0 for k in ("load", "segment", "bulk", "relax", "stiffness", "transport", "total"))
+
+    assert records[1]["diagnostics"]["run"]["cache_hit"] is True
+    assert records[2]["error_type"] == "RuntimeError"
+
+    # Stage 1 & 2 layer + bulk summaries.
+    layers = rec0["diagnostics"]["layers"]
+    assert len(layers) == 2
+    assert all(ly["used_bulk_override"] is True for ly in layers)
+    assert all("bulk" in ly and ly["bulk"]["debye_temperature_k"] > 0.0 for ly in layers)
+    assert all(ly["bulk"]["details"]["k_bulk_source"] in ("layer_cleave", "primitive_slab", "elastic_debye") for ly in layers)
+
+    # Stage 3, 4 & 5 interface relaxation, stiffness, cancellation, and waterfall checks.
+    itf0 = rec0["diagnostics"]["interfaces"][0]
+    assert itf0["details"]["exposed_left_atoms"] > 0
+    assert itf0["details"]["exposed_right_atoms"] > 0
+    assert "relax" in itf0["details"]
+    assert "stiffness" in itf0["details"]
+    stf = itf0["details"]["stiffness"]
+    assert "k_shear_neg_atom_frac" in stf
+    assert "k_shear_unsigned_sum_n_m3" in stf
+    assert len(itf0["g_2p_dmm_nobond_mw_m2_k"]) == 2
+    assert len(itf0["g_2p_amm_nobond_mw_m2_k"]) == 2
+    assert len(itf0["g_2p_mixed_nobond_mw_m2_k"]) == 2
+    assert all(0.0 <= p <= 1.0 + 1e-12 for p in itf0["mean_specularity"])
+    assert all(0.0 <= b <= 1.0 + 1e-12 for b in itf0["mean_bonding"])
+    np.testing.assert_allclose(itf0["r_share_pct"], [100.0, 100.0], atol=1e-9)
+
+    # Summary viewer CLI parses all 3 records (ok, cached, error) cleanly.
+    inspect_diag_mod.main([str(diag_log), "--temp", "300"])
+    summary_out = capsys.readouterr().out
+    assert "al_cu_case_1" in summary_out
+    assert "al_cu_cached" in summary_out
+    assert "broken_case" in summary_out
+    assert "STAGE 5: CONDUCTANCE WATERFALL" in summary_out

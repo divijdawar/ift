@@ -246,6 +246,7 @@ class BulkThermalData:
     acoustic_flux_prefactor_m2_s_rad3: float | None = None
     primitive_atoms: int = 1
     atomic_volume_m3: float | None = None
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         edges = np.asarray(self.omega_edges_rad_s, dtype=float)
@@ -324,6 +325,7 @@ class InterfaceData:
     relax_steps: int = 0
     k3_normal_n_m4: float | None = None
     gamma_int: float | None = None
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         k_n = _checked_positive_or_inf(self.k_normal_n_m3, "k_normal_n_m3", allow_zero=True)
@@ -449,6 +451,7 @@ def debye_bulk_data(
     bulk_stiffness_normal_n_m3: float | None = None,
     bulk_stiffness_shear_n_m3: float | None = None,
     primitive_atoms: int = 1,
+    diagnostics: Mapping[str, Any] | None = None,
 ) -> BulkThermalData:
     """Build isotropic Debye BulkThermalData from sound speeds and atomic density."""
     if not np.isfinite(number_density_m3) or number_density_m3 <= 0.0:
@@ -469,6 +472,12 @@ def debye_bulk_data(
     k_bulk_s = bulk_stiffness_shear_n_m3 if bulk_stiffness_shear_n_m3 is not None else solid.density_kg_m3 * solid.transverse_m_s**2 / d_eff
     if kappa_w_m_k is None and (not is_crystalline) and (not is_metal):
         kappa_w_m_k = lambda temps: cahill_pohl_kappa(solid, theta_d, temps, number_density_m3=number_density_m3)
+    diag = {
+        "k_bulk_source": "elastic_debye",
+        "f_max_thz": round(float(omega_d / (2.0 * np.pi * 1e12)), 4),
+    }
+    if diagnostics:
+        diag.update(diagnostics)
     return BulkThermalData(
         name=name,
         solid=solid,
@@ -485,6 +494,7 @@ def debye_bulk_data(
         acoustic_cutoff_rad_s=float(min(omega_d, 2.0 * np.diff(edges)[0])),
         primitive_atoms=primitive_atoms,
         atomic_volume_m3=float(1.0 / number_density_m3),
+        diagnostics=diag,
     )
 
 def _metal_ep_resistivity_fraction(bulk: BulkThermalData) -> float:
@@ -622,19 +632,26 @@ def _acoustic_low_omega_integrals(
     omega_k_t: float,
     w_l: float,
     w_t: float,
-) -> tuple[
-    NDArray[np.float64],
-    NDArray[np.float64],
-    NDArray[np.float64],
-    NDArray[np.float64],
-    NDArray[np.float64],
-    NDArray[np.float64],
-    NDArray[np.float64],
-]:
+) -> dict[str, NDArray[np.float64]]:
     """Exact 48-node Gauss-Legendre integration over [0, omega_split] in the linear acoustic cone."""
+    keys = (
+        "g_el",
+        "g_a_gap",
+        "g_b_gap",
+        "g_bal_a",
+        "g_bal_b",
+        "g_bal_a_diff",
+        "g_bal_b_diff",
+        "g_dmm_nobond",
+        "g_amm_nobond",
+        "g_mixed_nobond",
+        "g_el_l",
+        "g_el_t",
+        "g_spec_num",
+        "g_spec_den",
+    )
     if omega_split <= 0.0:
-        zeros = np.zeros_like(temperatures, dtype=float)
-        return zeros, zeros, zeros, zeros, zeros, zeros, zeros
+        return {k: np.zeros_like(temperatures, dtype=float) for k in keys}
     thermal_omega = (_K_B / _HBAR) * temperatures
     half = 0.5 * np.minimum(omega_split, _DEBYE_TAIL_X * thermal_omega)
     omega = half[:, None] * (_ACOUSTIC_NODES + 1.0)
@@ -646,24 +663,36 @@ def _acoustic_low_omega_integrals(
     pref_b = right.acoustic_flux_prefactor()
     phi_a = pref_a * omega**2
     phi_b = pref_b * omega**2
-    m_smooth = tau_amm * np.minimum(phi_a, phi_b)
+    phi_min = np.minimum(phi_a, phi_b)
+    m_smooth = tau_amm * phi_min
     m_dmm = (pref_a * pref_b / (pref_a + pref_b)) * omega**2
 
     if c_eta_eta_over_c == 0.0:
         spec = np.ones_like(omega)
     else:
         spec = np.exp(-4.0 * (c_eta_eta_over_c * omega) ** 2)
-    bond = w_l * _prasher_branch_factor(omega, omega_k_l) + w_t * _prasher_branch_factor(omega, omega_k_t)
-    m_el = (spec * m_smooth + (1.0 - spec) * m_dmm) * bond
+    b_l = _prasher_branch_factor(omega, omega_k_l)
+    b_t = _prasher_branch_factor(omega, omega_k_t)
+    bond = w_l * b_l + w_t * b_t
+    m_mixed = spec * m_smooth + (1.0 - spec) * m_dmm
+    m_el = m_mixed * bond
 
-    g_el_low = half * ((c_mode * m_el) @ _ACOUSTIC_WEIGHTS)
-    g_a_gap_low = half * ((c_mode * (phi_a * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
-    g_b_gap_low = half * ((c_mode * (phi_b * bond - m_el)) @ _ACOUSTIC_WEIGHTS)
-    g_bal_a_low = half * ((c_mode * phi_a) @ _ACOUSTIC_WEIGHTS)
-    g_bal_b_low = half * ((c_mode * phi_b) @ _ACOUSTIC_WEIGHTS)
-    g_bal_a_diff_low = half * ((c_mode * (phi_a - m_el)) @ _ACOUSTIC_WEIGHTS)
-    g_bal_b_diff_low = half * ((c_mode * (phi_b - m_el)) @ _ACOUSTIC_WEIGHTS)
-    return g_el_low, g_a_gap_low, g_b_gap_low, g_bal_a_low, g_bal_b_low, g_bal_a_diff_low, g_bal_b_diff_low
+    return {
+        "g_el": half * ((c_mode * m_el) @ _ACOUSTIC_WEIGHTS),
+        "g_a_gap": half * ((c_mode * (phi_a * bond - m_el)) @ _ACOUSTIC_WEIGHTS),
+        "g_b_gap": half * ((c_mode * (phi_b * bond - m_el)) @ _ACOUSTIC_WEIGHTS),
+        "g_bal_a": half * ((c_mode * phi_a) @ _ACOUSTIC_WEIGHTS),
+        "g_bal_b": half * ((c_mode * phi_b) @ _ACOUSTIC_WEIGHTS),
+        "g_bal_a_diff": half * ((c_mode * (phi_a - m_el)) @ _ACOUSTIC_WEIGHTS),
+        "g_bal_b_diff": half * ((c_mode * (phi_b - m_el)) @ _ACOUSTIC_WEIGHTS),
+        "g_dmm_nobond": half * ((c_mode * m_dmm) @ _ACOUSTIC_WEIGHTS),
+        "g_amm_nobond": half * ((c_mode * m_smooth) @ _ACOUSTIC_WEIGHTS),
+        "g_mixed_nobond": half * ((c_mode * m_mixed) @ _ACOUSTIC_WEIGHTS),
+        "g_el_l": half * ((c_mode * (m_mixed * b_l)) @ _ACOUSTIC_WEIGHTS),
+        "g_el_t": half * ((c_mode * (m_mixed * b_t)) @ _ACOUSTIC_WEIGHTS),
+        "g_spec_num": half * ((c_mode * (phi_min * spec)) @ _ACOUSTIC_WEIGHTS),
+        "g_spec_den": half * ((c_mode * phi_min) @ _ACOUSTIC_WEIGHTS),
+    }
 
 def _normal_contact_factor(interface: InterfaceData) -> float:
     """Dimensionless symmetric contact factor in [0, 1] for metal/metal electronic transmission."""
@@ -716,12 +745,14 @@ def single_interface_conductance(
     omega_k_l = active.c_k * k_ex_n * (z_l_a + z_l_b) / (z_l_a * z_l_b)
     omega_k_t = active.c_k * k_ex_s * (z_t_a + z_t_b) / (z_t_a * z_t_b)
     w_l, w_t = polarization_flux_weights(left.solid, right.solid)
-    bonding = w_l * _prasher_branch_factor(centers, omega_k_l) + w_t * _prasher_branch_factor(centers, omega_k_t)
+    b_l = _prasher_branch_factor(centers, omega_k_l)
+    b_t = _prasher_branch_factor(centers, omega_k_t)
+    bonding = w_l * b_l + w_t * b_t
 
     # 4. Split Landauer integral: exact Gauss-Legendre on [0, omega_split] + discrete full-BZ above omega_split.
     omega_soft_max = min(left.omega_max_rad_s, right.omega_max_rad_s)
     omega_split = min(max(left.acoustic_cutoff_rad_s, right.acoustic_cutoff_rad_s), omega_soft_max)
-    g_el_low, g_a_gap_low, g_b_gap_low, g_bal_a_low, g_bal_b_low, g_bal_a_diff_low, g_bal_b_diff_low = _acoustic_low_omega_integrals(
+    low = _acoustic_low_omega_integrals(
         left,
         right,
         temperatures,
@@ -736,19 +767,34 @@ def single_interface_conductance(
 
     c_mode = mode_heat_capacity(centers, temperatures)
     d_omega_above = _interval_overlap_widths(edges, omega_split, float(edges[-1]))
-    m_elastic = (specularity * m_smooth + (1.0 - specularity) * m_dmm) * bonding
+    phi_min = np.minimum(phi_a, phi_b)
+    m_mixed_nobond = specularity * m_smooth + (1.0 - specularity) * m_dmm
+    m_elastic = m_mixed_nobond * bonding
     el_integrand = m_elastic * d_omega_above
-    g_elastic = g_el_low + c_mode @ el_integrand
-    g_bal_a = g_bal_a_low + c_mode @ (phi_a * d_omega_above)
-    g_bal_b = g_bal_b_low + c_mode @ (phi_b * d_omega_above)
+    g_elastic = low["g_el"] + c_mode @ el_integrand
+    g_bal_a = low["g_bal_a"] + c_mode @ (phi_a * d_omega_above)
+    g_bal_b = low["g_bal_b"] + c_mode @ (phi_b * d_omega_above)
+
+    # Stage 5 ablation waterfall & flux-averaged channel factors (zero extra force calls).
+    g_2p_dmm_nobond = low["g_dmm_nobond"] + c_mode @ (m_dmm * d_omega_above)
+    g_2p_amm_nobond = low["g_amm_nobond"] + c_mode @ (m_smooth * d_omega_above)
+    g_2p_mixed_nobond = low["g_mixed_nobond"] + c_mode @ (m_mixed_nobond * d_omega_above)
+    g_el_l_only = low["g_el_l"] + c_mode @ (m_mixed_nobond * b_l * d_omega_above)
+    g_el_t_only = low["g_el_t"] + c_mode @ (m_mixed_nobond * b_t * d_omega_above)
+    spec_num = low["g_spec_num"] + c_mode @ (phi_min * specularity * d_omega_above)
+    spec_den = low["g_spec_den"] + c_mode @ (phi_min * d_omega_above)
+    mean_specularity = np.divide(spec_num, spec_den, out=np.ones_like(spec_num), where=spec_den > 0.0)
+    mean_bonding = np.divide(g_elastic, g_2p_mixed_nobond, out=np.ones_like(g_elastic), where=g_2p_mixed_nobond > 0.0)
+    mean_bonding_l = np.divide(g_el_l_only, g_2p_mixed_nobond, out=np.ones_like(g_el_l_only), where=g_2p_mixed_nobond > 0.0)
+    mean_bonding_t = np.divide(g_el_t_only, g_2p_mixed_nobond, out=np.ones_like(g_el_t_only), where=g_2p_mixed_nobond > 0.0)
 
     # 5. 3-phonon-capped (2 * omega_max_soft), bond-coupled, Debye-scaled inelastic channel.
     # Subtract elastic flux from each side's ceiling integrand before BLAS summation to prevent
     # float64 cancellation / ULP drift when g_ceil == g_elastic (e.g. identical crystals).
     omega_cap = 2.0 * omega_soft_max
     d_omega_ceil = _interval_overlap_widths(edges, omega_split, omega_cap)
-    g_a_gap = g_a_gap_low + c_mode @ (phi_a * bonding * d_omega_ceil - el_integrand)
-    g_b_gap = g_b_gap_low + c_mode @ (phi_b * bonding * d_omega_ceil - el_integrand)
+    g_a_gap = low["g_a_gap"] + c_mode @ (phi_a * bonding * d_omega_ceil - el_integrand)
+    g_b_gap = low["g_b_gap"] + c_mode @ (phi_b * bonding * d_omega_ceil - el_integrand)
     g_min_gap = np.minimum(g_a_gap, g_b_gap)
     g_ceil = g_elastic + g_min_gap
 
@@ -763,8 +809,8 @@ def single_interface_conductance(
     # cancellation-free difference:
     #   R_kapitza = 0.5 * ((G_bal_A - G_2p)/(G_2p * G_bal_A) + (G_bal_B - G_2p)/(G_2p * G_bal_B)).
     # Virtual self-interfaces explicitly report finite 2-probe ballistic conductance.
-    diff_a = (g_bal_a_diff_low + c_mode @ ((phi_a - m_elastic) * d_omega_above)) - g_inelastic
-    diff_b = (g_bal_b_diff_low + c_mode @ ((phi_b - m_elastic) * d_omega_above)) - g_inelastic
+    diff_a = (low["g_bal_a_diff"] + c_mode @ ((phi_a - m_elastic) * d_omega_above)) - g_inelastic
+    diff_b = (low["g_bal_b_diff"] + c_mode @ ((phi_b - m_elastic) * d_omega_above)) - g_inelastic
     term_a = np.divide(diff_a, g_phonon_2p * g_bal_a, out=np.full_like(diff_a, np.inf), where=(g_phonon_2p > 0.0) & (g_bal_a > 0.0))
     term_b = np.divide(diff_b, g_phonon_2p * g_bal_b, out=np.full_like(diff_b, np.inf), where=(g_phonon_2p > 0.0) & (g_bal_b > 0.0))
     r_diff = 0.5 * (term_a + term_b)
@@ -821,25 +867,43 @@ def single_interface_conductance(
         if (math.isfinite(interface.k_shear_n_m3) and inv_bulk_s > 0.0)
         else None
     )
+    four_probe_amp = np.divide(
+        g_phonon,
+        g_phonon_2p,
+        out=np.where(np.isinf(g_phonon), np.inf, 0.0),
+        where=(g_phonon_2p > 0.0) & np.isfinite(g_phonon),
+    )
     return {
         "label": interface.label or f"{left.name}/{right.name}",
         "temperatures_k": temperatures,
         "g_w_m2_k": g_total,
         "r_k_m2_k_w": r_total,
         "r_kapitza_m2_k_w": r_kapitza,
+        "g_2p_dmm_nobond_w_m2_k": g_2p_dmm_nobond,
+        "g_2p_amm_nobond_w_m2_k": g_2p_amm_nobond,
+        "g_2p_mixed_nobond_w_m2_k": g_2p_mixed_nobond,
         "g_elastic_w_m2_k": g_elastic,
         "g_inelastic_w_m2_k": g_inelastic,
         "g_phonon_2p_w_m2_k": g_phonon_2p,
         "g_phonon_w_m2_k": g_phonon,
+        "four_probe_amp": four_probe_amp,
         "g_ceil_w_m2_k": g_ceil,
         "g_bal_left_w_m2_k": g_bal_a,
         "g_bal_right_w_m2_k": g_bal_b,
         "g_ep_w_m2_k": g_ep,
         "g_ee_w_m2_k": g_ee,
+        "mean_specularity": mean_specularity,
+        "mean_bonding": mean_bonding,
+        "mean_bonding_l": mean_bonding_l,
+        "mean_bonding_t": mean_bonding_t,
         "tau_amm": tau_amm,
         "w_l": w_l,
         "w_t": w_t,
+        "roughness_geom_m": interface.roughness_m,
+        "mismatch_length_m": interface.mismatch_length_m,
         "eta_eff_m": eta_eff,
+        "k_normal_n_m3": interface.k_normal_n_m3,
+        "k_shear_n_m3": interface.k_shear_n_m3,
         "k_excess_normal_n_m3": k_ex_n,
         "k_excess_shear_n_m3": k_ex_s,
         "k_normal_ratio": k_normal_ratio,
@@ -854,6 +918,7 @@ def single_interface_conductance(
         "relax_steps": interface.relax_steps,
         "k3_normal_n_m4": interface.k3_normal_n_m4,
         "gamma_int": interface.gamma_int,
+        "interface_diagnostics": dict(interface.diagnostics),
     }
 
 def stack_conductance(
@@ -889,6 +954,20 @@ def stack_conductance(
         })
 
     r_total = r_boundary + r_films
+    n_inf = np.zeros_like(r_total, dtype=float)
+    for rep in interface_reports:
+        n_inf = n_inf + np.isinf(rep["r_k_m2_k_w"]).astype(float)
+    for rep in interlayer_reports:
+        n_inf = n_inf + np.isinf(rep["r_film_m2_k_w"]).astype(float)
+    finite_pos = np.isfinite(r_total) & (r_total > 0.0)
+    for rep in interface_reports:
+        r_part = rep["r_k_m2_k_w"]
+        share = np.divide(100.0 * r_part, r_total, out=np.zeros_like(r_total), where=finite_pos & np.isfinite(r_part))
+        rep["r_share_pct"] = np.where(np.isinf(r_part) & (n_inf > 0.0), 100.0 / np.maximum(n_inf, 1.0), share)
+    for rep in interlayer_reports:
+        r_part = rep["r_film_m2_k_w"]
+        share = np.divide(100.0 * r_part, r_total, out=np.zeros_like(r_total), where=finite_pos & np.isfinite(r_part))
+        rep["r_share_pct"] = np.where(np.isinf(r_part) & (n_inf > 0.0), 100.0 / np.maximum(n_inf, 1.0), share)
     g_total = np.where(
         ~np.isfinite(r_total),
         0.0,
